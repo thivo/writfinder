@@ -1,0 +1,43 @@
+# WritFinder
+
+Addon for WoW Forever (Interface 16001). Finds the cheapest Craftsman's Writs per reputation and the cheapest Waylaid Crates per Merchant's Favor, and shows where to turn them in.
+
+## Features
+
+- **Writs:** all Craftsman's Writs sorted by gold per rep (writ + requested item). Stuff you already have counts as free. Writs you turned in today are marked and moved down until the daily reset.
+- **Use my crafting:** open your profession window once and WritFinder compares the AH price of the requested item with what it costs you to craft it.
+- **Crates:** Waylaid Crates sorted by gold per Merchant's Favor (crate + cheapest bundle). Also has a mode for Forged Delivery Receipts.
+- **Turn in all crates at once:** talk to the crate quartermaster with two or more sealed crates and WritFinder turns them all in and posts a summary in chat.
+- **Map:** turn-in locations on the world map and minimap, built in for 142 of 149 writs. Hover a badge for price and rating, click it to put the writ on your shopping list.
+- **Shopping list:** click the bag icon in a row, or hold the mouse button and drag over several bag icons. The Shopping tab and the map show the list as a route starting near you.
+- **Rep calculator:** how many writs or receipts you need for the next tiers and what that costs today.
+- **Prices:** from a full AH scan (once per 15 min), from every normal AH search, or from Auctionator.
+
+## Installation
+
+Install it with the CurseForge app, or download the zip from [Releases](../../releases) and extract it to `World of Warcraft\_forever_\Interface\AddOns\`.
+
+## Commands
+
+| Command | |
+|---|---|
+| `/writs` | open/close the window (`/writfinder` works too) |
+| `/writs scan` | full AH scan, auction house must be open |
+| `/writs map` | map icons on/off |
+| `/writs minimap` | show/hide the minimap button |
+| `/writs reset` | clear saved prices |
+| `/writs help` | list commands in chat |
+
+Settings and an in-game help page are behind the gear button in the window.
+
+## Optional addons
+
+WritFinder works without any other addon. If installed, it uses Auctionator (prices, AH search), Questie/QuestieDB (live turn-in locations), OpenMap (map button) and TomTom (waypoints).
+
+## License
+
+Copyright (C) 2026 thivo. Licensed under the [GNU GPL v3](LICENSE) or later.
+
+The built-in turn-in locations come from [QuestieDB](https://github.com/Questie/QuestieDB) (GPLv3) – thanks to the Questie team.
+
+Libraries in `Libs/` belong to their authors: LibStub, CallbackHandler-1.0 and LibDBIcon-1.0 (Ace3 BSD license), HereBeDragons-2.0 by Nevcairiel (BSD), LibDataBroker-1.1 by tekkub (see `Libs/LICENSE-LibDataBroker.txt`).

@@ -1,0 +1,26 @@
+# Build output of the BigWigs Packager
+.release/
+*.zip
+
+# Secrets: never commit tokens or local env files
+.env
+.env.*
+*.token
+
+# OS files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*~
+*.bak
+*.tmp
+
+# Local tool settings
+.claude/

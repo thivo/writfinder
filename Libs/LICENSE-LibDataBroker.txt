@@ -1,0 +1,14 @@
+LibDataBroker-1.1
+Author: tekkub (former author: Elkano)
+Source: https://github.com/tekkub/libdatabroker-1-1
+        https://www.curseforge.com/wow/addons/libdatabroker-1-1
+
+License status (checked 2026-12-08):
+The author has not published a license text for LibDataBroker-1.1.
+The source repository contains no LICENSE file and the library source
+contains no license header. The CurseForge project page lists the
+license as "All Rights Reserved".
+
+LibDataBroker-1.1 is included here unmodified, as an embedded library,
+in the same way it is distributed inside many World of Warcraft addons.
+All rights to LibDataBroker-1.1 remain with its author.
