@@ -6,7 +6,7 @@
 ## SavedVariables: WritFinderDB
 ## OptionalDeps: Auctionator, QuestieDB, Questie, OpenMap, GatherMate2, RXPGuides, TomTom
 ## IconTexture: Interface\Icons\INV_Scroll_03
-## X-Curse-Project-ID:
+## X-Curse-Project-ID: 1861333
 
 Libs\LibStub.lua
 Libs\CallbackHandler-1.0.lua

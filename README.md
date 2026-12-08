@@ -9,8 +9,10 @@ Addon for WoW Forever (Interface 16001). Finds the cheapest Craftsman's Writs pe
 - **Crates:** Waylaid Crates sorted by gold per Merchant's Favor (crate + cheapest bundle). Also has a mode for Forged Delivery Receipts.
 - **Turn in all crates at once:** talk to the crate quartermaster with two or more sealed crates and WritFinder turns them all in and posts a summary in chat.
 - **Map:** turn-in locations on the world map and minimap, built in for 142 of 149 writs. Hover a badge for price and rating, click it to put the writ on your shopping list.
-- **Shopping list:** click the bag icon in a row, or hold the mouse button and drag over several bag icons. The Shopping tab and the map show the list as a route starting near you.
+- **Shopping list:** click the bag icon in a row, or hold the mouse button and drag over several bag icons. The Shopping tab and the map show the list as a route starting near you. If "Show in AH" finds that an item or writ is sold out, a popup tells you and the writ is taken off the list, so you don't buy the other half.
+- **Buy list:** checks the whole shopping list on the AH and shows writs and items side by side with the total. Combos with a sold-out half are skipped. Then one click per purchase (Blizzard doesn't allow more), item before writ. A key can be bound to "Buy next".
 - **Rep calculator:** how many writs or receipts you need for the next tiers and what that costs today.
+- **Customization:** sliders in the settings for map and minimap icon size, window size, and route line width and opacity.
 - **Prices:** from a full AH scan (once per 15 min), from every normal AH search, or from Auctionator.
 
 ## Installation
@@ -23,6 +25,7 @@ Install it with the CurseForge app, or download the zip from [Releases](../../re
 |---|---|
 | `/writs` | open/close the window (`/writfinder` works too) |
 | `/writs scan` | full AH scan, auction house must be open |
+| `/writs buy` | buy the shopping list, auction house must be open |
 | `/writs map` | map icons on/off |
 | `/writs minimap` | show/hide the minimap button |
 | `/writs reset` | clear saved prices |

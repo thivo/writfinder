@@ -179,13 +179,37 @@ local function RequestLoad(id)
   end
 end
 
-local function Count(id)
-  if not id then return 0 end
+local function BagCount(id)
   if C_Item and C_Item.GetItemCount then
     return C_Item.GetItemCount(id, true) or 0
   end
   if GetItemCount then return GetItemCount(id, true) or 0 end
   return 0
+end
+
+-- Im AH gekauft, liegt aber noch im Briefkasten: zaehlt schon als "hast du"
+local MAIL_KEEP = 30 * 86400
+local function MailCount(id)
+  local m = WritFinderDB and WritFinderDB.inMail and WritFinderDB.inMail[id]
+  if not m then return 0 end
+  -- was seit dem Kauf in Taschen/Bank dazukam, ist aus dem Briefkasten geholt
+  local left = math.min(m.n, m.n - (BagCount(id) - m.base))
+  if left <= 0 or time() - m.t > MAIL_KEEP then
+    WritFinderDB.inMail[id] = nil
+    return 0
+  end
+  return left
+end
+
+local function AddToMail(id, n)
+  if not (id and n and n > 0 and WritFinderDB) then return end
+  WritFinderDB.inMail = WritFinderDB.inMail or {}
+  WritFinderDB.inMail[id] = { n = MailCount(id) + n, base = BagCount(id), t = time() }
+end
+
+local function Count(id)
+  if not id then return 0 end
+  return BagCount(id) + MailCount(id)
 end
 
 local function Money(c)
@@ -1010,6 +1034,25 @@ local function PinTooltip(pin)
 end
 
 local ARC_DOTS = 48
+-- Darstellung (Settings > Customization)
+-- Stufe 0..10, gespeichert in WritFinderDB.style; Stufe 5 = mid
+local LOOK = {
+  worldPin   = { lo = 0.5, mid = 1, hi = 2, def = 5 },
+  miniPin    = { lo = 0.5, mid = 1, hi = 2, def = 5 },
+  uiScale    = { lo = 0.7, mid = 1, hi = 1.3, def = 5 },
+  routeWidth = { lo = 0.3, mid = 1, hi = 3, def = 5 },
+  routeAlpha = { lo = 0.1, mid = 0.55, hi = 1, def = 9 },
+}
+local function LookLevel(k)
+  local n = WritFinderDB and WritFinderDB.style and WritFinderDB.style[k]
+  return n or LOOK[k].def
+end
+local function Look(k)
+  local d, n = LOOK[k], LookLevel(k)
+  if n <= 5 then return d.lo + (d.mid - d.lo) * n / 5 end
+  return d.mid + (d.hi - d.mid) * (n - 5) / 5
+end
+
 local function MakePin(pool, index, parent)
   local p = pool[index]
   if p then return p end
@@ -1146,8 +1189,8 @@ local function StylePin(p, g, big)
     p.ring:SetVertexColor(0.15, 0.5, 1, 1)      -- normal: blau
   end
   p.arcFrac = (frac > 0 and frac < 1) and frac or 0
-  p.baseSize = big and 22 or 18
-  if g.planOnly then p.baseSize = p.baseSize - 4 end
+  p.baseSize = math.floor((big and 22 or 18) * Look(big and "worldPin" or "miniPin") + 0.5)
+  if g.planOnly then p.baseSize = math.max(8, p.baseSize - 4) end
   p:SetSize(p.baseSize, p.baseSize)
   p:Layout()
   p:SetAlpha(g.planOnly and 0.8 or 1)
@@ -1297,7 +1340,8 @@ function WF:DrawRoute()
   if #stops < 2 then return end
   local w, h = canvas:GetWidth(), canvas:GetHeight()
   local scale = (canvas.GetScale and canvas:GetScale()) or 1
-  local thick = math.max(1.5, 3 / (scale > 0 and scale or 1))
+  local thick = math.max(1, 3 * Look("routeWidth") / (scale > 0 and scale or 1))
+  local alpha = Look("routeAlpha")
   local li = 0
   for i = 1, #stops - 1 do
     local s1, s2 = stops[i], stops[i + 1]
@@ -1309,9 +1353,9 @@ function WF:DrawRoute()
         local line = routeLines[li]
         if not line then
           line = routeFrame:CreateLine(nil, "OVERLAY")
-          line:SetColorTexture(1, 0.82, 0, 0.9)
           routeLines[li] = line
         end
+        line:SetColorTexture(1, 0.82, 0, alpha)
         line:SetThickness(thick)
         line:SetStartPoint("TOPLEFT", canvas, x1 * w, -y1 * h)
         line:SetEndPoint("TOPLEFT", canvas, x2 * w, -y2 * h)
@@ -1742,7 +1786,7 @@ local ROW_H = 18
 ------------------------------------------------------------------------
 -- Suche im Auktionshaus (Auctionator, sonst Blizzard-Suchleiste)
 ------------------------------------------------------------------------
-function WF:SearchAH(names)
+function WF:SearchAH(names, fromShop)
   if not WF.ahOpen then return false end
   local list = {}
   for _, n in ipairs(names) do if n and n ~= "" then list[#list + 1] = n end end
@@ -1752,6 +1796,7 @@ function WF:SearchAH(names)
     local ok = pcall(api.MultiSearchExact, "WritFinder", list)
     if ok then
       Print("Searching the AH: " .. table.concat(list, ", "))
+      WF:StartGoneCheck(list, fromShop)
       return true
     end
   end
@@ -1763,12 +1808,14 @@ function WF:SearchAH(names)
     ahf.SearchBar.SearchBox:SetText(list[1])
     pcall(ahf.SearchBar.StartSearch, ahf.SearchBar)
     Print("Searching the AH: " .. list[1])
+    WF:StartGoneCheck({ list[1] })
     return true
   end
   if _G.BrowseName and _G.AuctionFrameBrowse_Search then
     _G.BrowseName:SetText(list[1])
     pcall(_G.AuctionFrameBrowse_Search)
     Print("Searching the AH: " .. list[1])
+    WF:StartGoneCheck({ list[1] })
     return true
   end
   Print("Could not start an AH search.")
@@ -1822,6 +1869,62 @@ local function NewCheck(parent, label, checked, onClick)
   lbl:SetPoint("LEFT", cb, "RIGHT", 0, 1)
   cb.label = lbl
   return cb
+end
+
+-- Schieberegler 0..10, rastet auf ganze Stufen ein; onChange(n, dragging)
+local function NewSlider(parent, label, value, onChange)
+  local W, THUMB = 200, 32
+  local s = CreateFrame("Slider", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  s:SetOrientation("HORIZONTAL")
+  s:SetSize(W, 15)
+  s:SetHitRectInsets(0, 0, -6, -6)
+  if s.SetBackdrop then
+    s:SetBackdrop({
+      bgFile = "Interface\\Buttons\\UI-SliderBar-Background",
+      edgeFile = "Interface\\Buttons\\UI-SliderBar-Border",
+      tile = true, tileSize = 8, edgeSize = 8,
+      insets = { left = 3, right = 3, top = 6, bottom = 6 },
+    })
+  end
+  s:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+  s:GetThumbTexture():SetSize(THUMB, THUMB)
+  s:SetMinMaxValues(0, 10)
+  s:SetValueStep(1)
+  if s.SetObeyStepOnDrag then s:SetObeyStepOnDrag(true) end
+  s:SetValue(value)
+  -- Markierungen fuer jede Stufe, 0 / 5 / 10 laenger und beschriftet
+  for i = 0, 10 do
+    local x = THUMB / 2 + i * (W - THUMB) / 10
+    local major = (i % 5 == 0)
+    local t = s:CreateTexture(nil, "ARTWORK")
+    t:SetColorTexture(1, 1, 1, major and 0.7 or 0.4)
+    t:SetSize(1, major and 6 or 4)
+    t:SetPoint("TOP", s, "BOTTOMLEFT", x, -1)
+    if major then
+      local n = NewLabel(s, "GameFontDisableSmall", tostring(i))
+      n:SetPoint("TOP", t, "BOTTOM", 0, -1)
+    end
+  end
+  local lbl = NewLabel(parent, "GameFontHighlightSmall", label)
+  lbl:SetPoint("BOTTOMLEFT", s, "TOPLEFT", 2, 3)
+  local val = NewLabel(parent, "GameFontNormal")
+  val:SetPoint("LEFT", s, "RIGHT", 8, 0)
+  local last = math.floor(value + 0.5)
+  val:SetText(last)
+  s:SetScript("OnValueChanged", function(self, v)
+    local n = math.floor(v + 0.5)
+    if v ~= n then self:SetValue(n) return end
+    val:SetText(n)
+    if n ~= last then
+      last = n
+      onChange(n, IsMouseButtonDown("LeftButton"))
+    end
+  end)
+  s:SetScript("OnMouseUp", function(self) onChange(math.floor(self:GetValue() + 0.5), false) end)
+  s:EnableMouseWheel(true)
+  s:SetScript("OnMouseWheel", function(self, d) self:SetValue(math.max(0, math.min(10, math.floor(self:GetValue() + 0.5) + d))) end)
+  s.label = lbl
+  return s
 end
 
 local SOURCE_TEXT = {
@@ -2577,6 +2680,7 @@ function WF:CreateUI()
   frame = CreateFrame("Frame", "WritFinderFrame", UIParent, "BasicFrameTemplateWithInset")
   frame:SetSize(860, 590)
   frame:SetPoint("CENTER")
+  frame:SetScale(Look("uiScale"))
   frame:SetFrameStrata("DIALOG")
   frame:SetMovable(true)
   frame:EnableMouse(true)
@@ -3214,7 +3318,9 @@ local HELP_TEXT = table.concat({
   "Add writs to your shopping list with the bag icon in a row, or with the badges on the map. Writs on the list get a gold background.",
   "To add several writs at once, press the mouse button on a bag icon, hold it and drag over the other bag icons. The first row decides: if it was not on the list, every row you drag over is added; if it was, they are all removed.",
   "The Shopping tab lists them in route order with what is still to buy. At the auction house, use the writ and item icons there to search.",
+  "Anything an AH search from WritFinder does not find counts as sold out. If a writ on your list loses its item (or the writ itself is gone), a short popup tells you, and after OK that writ is taken off the shopping list and the route. 'Show in AH' then searches the rest again, so the other half doesn't show up in the AH list.",
   "On the map, listed writs show a bag on their badge until you have both the writ and the item, then a green check. A yellow line links them in a short route starting near you, with numbers for the order.",
+  "'Buy list' (auction house open) checks every writ and item on your list and shows them in a popup: writ on the left, item on the right, with the total. Combos where one half is sold out are skipped and taken off the list. After 'Buy', every purchase needs one click (Blizzard does not allow more), commodities two: buy, then confirm. The item is bought before its writ, so you never end up with a writ whose item is gone. If a price went up, you are asked first. You can bind a key to 'Buy next' under Key Bindings > AddOns > WritFinder. Bought things go to your mailbox and count as 'have' right away.",
   "The route and its badges stay on the map even when this window is closed ('Route on map'). Turned-in writs leave the list automatically.",
   " ",
   "|cffffd100Crates tab|r",
@@ -3236,6 +3342,9 @@ local HELP_TEXT = table.concat({
   "Forged Delivery Receipts also show their Favor cost (15 Merchant's Favor each). Your current Favor and how many receipts it buys are shown next to 'Clear'.",
   "If your reputation can't be read, type the missing rep into 'Missing rep (manual)'.",
   "Tier limits used: Friendly 6000, Honored 12000, Revered 21000 (as in Classic).",
+  " ",
+  "|cffffd100Customization|r",
+  "The sliders above change the size of the map and minimap icons, the window size, and how thick and visible the route line is. Each goes from 0 to 10 and snaps to whole steps; 5 is the default (route opacity: 9). Mouse wheel works too. 'Reset look' puts everything back.",
 }, "\n")
 
 function WF:CreateHelpPanel(hp)
@@ -3289,17 +3398,58 @@ function WF:CreateHelpPanel(hp)
     WF:Refresh()
     WF:UpdatePins()
   end)
+
+  -- Darstellung
+  local chead = NewLabel(hp, "GameFontNormal", "Customization")
+  chead:SetPoint("TOPLEFT", 18, -146)
+  local function ApplyScale()
+    local v = Look("uiScale")
+    if frame then frame:SetScale(v) end
+    local bf = _G.WritFinderBuyFrame
+    if bf then bf:SetScale(v) end
+  end
+  local sliders = {
+    { "World map icon size", "worldPin", function() WF:UpdatePins() end },
+    { "Minimap icon size", "miniPin", function() WF:UpdatePins() end },
+    { "Window size", "uiScale", function(dragging) if not dragging then ApplyScale() end end },
+    { "Route line width", "routeWidth", function() WF:DrawRoute() end },
+    { "Route opacity", "routeAlpha", function() WF:DrawRoute() end },
+  }
+  hp.sliders = {}
+  for i, it in ipairs(sliders) do
+    local key, apply = it[2], it[3]
+    local s = NewSlider(hp, it[1], LookLevel(key), function(n, dragging)
+      WritFinderDB.style[key] = n
+      apply(dragging)
+    end)
+    local col = (i - 1) % 3
+    local row = math.floor((i - 1) / 3)
+    s:SetPoint("TOPLEFT", 22 + col * 280, -176 - row * 46)
+    s.key = key
+    hp.sliders[#hp.sliders + 1] = s
+  end
+  local lookBtn = CreateFrame("Button", nil, hp, "UIPanelButtonTemplate")
+  lookBtn:SetSize(120, 22)
+  lookBtn:SetPoint("TOPLEFT", 22 + 2 * 280, -218)
+  lookBtn:SetText("Reset look")
+  lookBtn:SetScript("OnClick", function()
+    wipe(WritFinderDB.style)
+    for _, s in ipairs(hp.sliders) do s:SetValue(LOOK[s.key].def) end
+    ApplyScale()
+    WF:UpdatePins()
+  end)
+
   local sep = hp:CreateTexture(nil, "ARTWORK")
   sep:SetColorTexture(1, 0.82, 0, 0.25)
-  sep:SetPoint("TOPLEFT", 14, -142)
-  sep:SetPoint("TOPRIGHT", -14, -142)
+  sep:SetPoint("TOPLEFT", 14, -262)
+  sep:SetPoint("TOPRIGHT", -14, -262)
   sep:SetHeight(1)
   local hhead = NewLabel(hp, "GameFontNormalLarge", "Help")
-  hhead:SetPoint("TOPLEFT", 18, -152)
+  hhead:SetPoint("TOPLEFT", 18, -270)
 
   -- Hilfe
   local sf = CreateFrame("ScrollFrame", "WritFinderHelpScroll", hp, "UIPanelScrollFrameTemplate")
-  sf:SetPoint("TOPLEFT", 16, -176)
+  sf:SetPoint("TOPLEFT", 16, -294)
   sf:SetPoint("BOTTOMRIGHT", -34, 16)
   local content = CreateFrame("Frame", nil, sf)
   content:SetSize(790, 10)
@@ -3695,6 +3845,11 @@ local function FillShopRow(row, r)
   local st
   if r.done then st = "|cff888888turned in|r"
   elseif r.bought then st = "|cff00ff00ready|r"
+  -- eins von beiden ist weg: das andere besser nicht kaufen
+  elseif not r.haveItem and not r.itemPrice then
+    st = r.haveWrit and "|cffff6060item missing|r" or "|cffff6060don't buy writ|r"
+  elseif not r.haveWrit and not r.writPrice then
+    st = r.haveItem and "|cffff6060writ missing|r" or "|cffff6060don't buy item|r"
   elseif not r.haveWrit and not r.haveItem then st = "|cffffd100buy both|r"
   elseif not r.haveWrit then st = "|cffffd100buy writ|r"
   else st = "|cffffd100buy item|r" end
@@ -3740,11 +3895,25 @@ function WF:CreateShopPanel(sp)
   upd:SetScript("OnClick", function() WF:RefreshShopPrices() end)
   sp.updBtn = upd
 
+  local buy = CreateFrame("Button", nil, sp, "UIPanelButtonTemplate")
+  buy:SetSize(90, 22)
+  buy:SetPoint("RIGHT", upd, "LEFT", -6, 0)
+  buy:SetText("Buy list")
+  buy:SetScript("OnClick", function() WF:StartAutoBuy() end)
+  buy:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Buy list", 1, 1, 1)
+    GameTooltip:AddLine("Checks every writ and item on the AH and shows what it would cost. Writs whose item (or the writ itself) is sold out are skipped. Then one click per purchase.", nil, nil, nil, true)
+    GameTooltip:Show()
+  end)
+  buy:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  sp.buyBtn = buy
+
   local routeCb = NewCheck(sp, "Route on map", WritFinderDB.shopRoute, function(on)
     WritFinderDB.shopRoute = on
     WF:UpdatePins()
   end)
-  routeCb:SetPoint("RIGHT", upd, "LEFT", -110, 0)
+  routeCb:SetPoint("RIGHT", buy, "LEFT", -110, 0)
   sp.routeCb = routeCb
 
   local h = MakeHeader(sp, SCOLS)
@@ -3759,6 +3928,7 @@ function WF:RefreshShop()
   local sp = frame.sp
   sp.routeCb:SetChecked(WritFinderDB.shopRoute and true or false)
   sp.updBtn:SetEnabled(WF.ahOpen and true or false)
+  sp.buyBtn:SetEnabled(WF.ahOpen and true or false)
   local data = WF:ShopRows()
   local list = sp.list
   for i, r in ipairs(data) do
@@ -3919,6 +4089,7 @@ end
 
 local liveBatch = {}
 function WF:OnLiveResults(event, arg1)
+  WF:NoteAHResult()
   local C = C_AuctionHouse
   if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
     if not (C and C.GetBrowseResults) then return end
@@ -3988,13 +4159,658 @@ function WF:RefreshShopPrices()
     end
   end
   if #names == 0 then Print("Nothing left to buy.") return end
-  local api = Auctionator and Auctionator.API and Auctionator.API.v1
-  if api and api.MultiSearchExact and pcall(api.MultiSearchExact, "WritFinder", names) then
-    Print("Showing " .. #names .. " items in the AH: " .. table.concat(names, ", "))
-  else
-    WF:SearchAH(names)
+  WF:SearchAH(names, true)
+end
+
+------------------------------------------------------------------------
+-- Ausverkauft erkennen: eine AH-Suche liefert fuer ausverkaufte Items einfach
+-- nichts. Darum merken wir uns, was gesucht wurde, und werten aus, sobald ein
+-- paar Sekunden keine Ergebnisse mehr kommen. Was dann nicht gesehen wurde, ist weg.
+------------------------------------------------------------------------
+local GONE_QUIET = 4     -- Sekunden ohne neue Ergebnisse = Suche fertig
+local GONE_MAX = 60      -- spaetestens dann auswerten
+
+-- fromShop = Suche kam von "Show in AH": nach dem Entfernen die Restliste neu suchen
+function WF:StartGoneCheck(names, fromShop)
+  local chk = WF.goneCheck
+  if not chk then
+    chk = { ids = {}, events = 0 }
+    WF.goneCheck = chk
+    chk.ticker = C_Timer.NewTicker(0.5, function() WF:TickGoneCheck() end)
+  end
+  local now = GetTime()
+  chk.started, chk.last = now, now
+  chk.fromShop = chk.fromShop or fromShop
+  for _, n in ipairs(names) do
+    local id = IDByName(n)
+    if id then chk.ids[id] = { name = n, t0 = time() } end
   end
 end
+
+-- Jede Antwort des AH zaehlt als "Suche laeuft noch"
+function WF:NoteAHResult()
+  local chk = WF.goneCheck
+  if chk then
+    chk.events = chk.events + 1
+    chk.last = GetTime()
+  end
+end
+
+function WF:CancelGoneCheck()
+  local chk = WF.goneCheck
+  if chk and chk.ticker then chk.ticker:Cancel() end
+  WF.goneCheck = nil
+end
+
+function WF:TickGoneCheck()
+  local chk = WF.goneCheck
+  if not chk then return end
+  local now = GetTime()
+  if now - chk.last < GONE_QUIET and now - chk.started < GONE_MAX then return end
+  WF:CancelGoneCheck()
+  -- ohne jede Antwort ist die Suche wohl gar nicht gelaufen: nichts als ausverkauft markieren
+  if chk.events == 0 then return end
+  local gone = {}
+  local pt = WritFinderDB.priceTime or {}
+  for id, e in pairs(chk.ids) do
+    if not pt[id] or pt[id] < e.t0 then
+      WF:SetLivePrice(id, nil)
+      gone[id] = true
+    end
+  end
+  WF.liveChanged = false
+  if not next(gone) then return end
+
+  -- Einkaufsliste: Writs, bei denen jetzt Writ oder Item fehlt (selbst herstellbar zaehlt nicht als fehlend)
+  local ids, lines = {}, {}
+  for _, r in ipairs(WF:ShopRows()) do
+    if not r.done and not r.bought then
+      local iid = IDByName(r.target)
+      if not r.haveItem and not r.itemPrice and iid and gone[iid] then
+        ids[#ids + 1] = r.id
+        lines[#lines + 1] = r.target .. " |cff999999(item sold out)|r"
+      elseif not r.haveWrit and not r.writPrice and gone[r.id] then
+        ids[#ids + 1] = r.id
+        lines[#lines + 1] = r.target .. " |cff999999(writ sold out)|r"
+      end
+    end
+  end
+  WF:Refresh()
+  WF:UpdatePins()
+  if #ids > 0 then WF:ShowGonePopup(ids, lines, chk.fromShop) end
+end
+
+-- Kurzes Popup: was weg ist, fliegt nach OK aus Einkaufsliste und Route
+StaticPopupDialogs["WRITFINDER_GONE"] = {
+  text = "%s",
+  button1 = OKAY or "OK",
+  OnAccept = function(_, data) WF:RemoveGone(data) end,
+  OnCancel = function(_, data) WF:RemoveGone(data) end,
+  timeout = 0,
+  whileDead = true,
+  hideOnEscape = true,
+  preferredIndex = 3,
+}
+
+function WF:ShowGonePopup(ids, lines, searchAgain)
+  local text = "|cffff6060No longer on the AH:|r\n\n" .. table.concat(lines, "\n") ..
+    "\n\nThese writs are removed from your shopping list and route."
+  if PlaySound and SOUNDKIT and SOUNDKIT.RAID_WARNING then pcall(PlaySound, SOUNDKIT.RAID_WARNING) end
+  StaticPopup_Show("WRITFINDER_GONE", text, nil, { ids = ids, searchAgain = searchAgain })
+end
+
+function WF:RemoveGone(data)
+  if not data or data.done then return end
+  data.done = true
+  for _, id in ipairs(data.ids) do WF:SetShop(id, nil) end
+  WF:UpdatePins()
+  WF:Refresh()
+  -- Restliste neu suchen, damit die andere Haelfte nicht mehr in der AH-Liste steht
+  if data.searchAgain and WF.ahOpen then WF:RefreshShopPrices() end
+end
+
+------------------------------------------------------------------------
+-- Autokauf: Einkaufsliste im AH nachschauen, Popup mit Writ links und Item
+-- rechts, dann pro Klick ein Kauf (Blizzard erlaubt Kaeufe nur per Klick/Taste).
+-- Fehlt eine Haelfte, wird die ganze Kombi nicht gekauft.
+------------------------------------------------------------------------
+local AB = {}               -- Zustand: nil, "scan", "review", "buying", "done"
+local AB_MAX = 20           -- so viele Kombis pro Durchgang
+local AB_TOLERANCE = 1.02   -- Commodity-Preis darf so viel hoeher sein, ohne nachzufragen
+
+local function SortPrice()
+  local o = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0
+  return { { sortOrder = o, reverseSort = false } }
+end
+
+-- Plan fuer n Stueck aus den gefundenen Angeboten; commit = Angebote verbrauchen
+local function ABPlan(id, n, commit)
+  local m = AB.market and AB.market[id]
+  if not m or not m.list then return nil, (m and m.timeout) and "no answer" or "sold out" end
+  if m.kind == "commodity" then
+    local left, cost, used = n, 0, {}
+    for _, l in ipairs(m.list) do
+      if left <= 0 then break end
+      local take = math.min(l.qty, left)
+      if take > 0 then
+        cost = cost + take * l.unit
+        left = left - take
+        used[#used + 1] = { l, take }
+      end
+    end
+    if left > 0 then return nil, "sold out" end
+    if commit then for _, u in ipairs(used) do u[1].qty = u[1].qty - u[2] end end
+    return cost, { kind = "commodity", id = id, qty = n, total = cost }
+  end
+  local picks, got, cost = {}, 0, 0
+  for _, l in ipairs(m.list) do
+    if got >= n then break end
+    if not l.used then
+      picks[#picks + 1] = l
+      got = got + l.qty
+      cost = cost + l.price
+    end
+  end
+  if got < n then return nil, "sold out" end
+  if commit then for _, l in ipairs(picks) do l.used = true end end
+  return cost, { kind = "item", id = id, auctions = picks, total = cost }
+end
+
+------------------------------------------------------------------------
+-- Fenster
+------------------------------------------------------------------------
+local ABC = { wName = 20, wPrice = 214, iName = 300, iPrice = 494, total = 580 }
+
+local function ABFrame()
+  if AB.frame then return AB.frame end
+  local f = CreateFrame("Frame", "WritFinderBuyFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  f:SetSize(660, 200)
+  f:SetPoint("CENTER", 0, 60)
+  f:SetScale(Look("uiScale"))
+  f:SetFrameStrata("DIALOG")
+  f:EnableMouse(true)
+  f:SetMovable(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", f.StartMoving)
+  f:SetScript("OnDragStop", f.StopMovingOrSizing)
+  if f.SetBackdrop then
+    f:SetBackdrop({
+      bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+      edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+      tile = true, tileSize = 32, edgeSize = 32,
+      insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
+  end
+  f.title = NewLabel(f, "GameFontNormalLarge", "Buy shopping list")
+  f.title:SetPoint("TOP", 0, -18)
+  local function Head(x, w, text, right)
+    local fs = NewLabel(f, "GameFontNormalSmall", text)
+    fs:SetPoint("TOPLEFT", x, -46)
+    fs:SetWidth(w)
+    fs:SetJustifyH(right and "RIGHT" or "LEFT")
+  end
+  Head(ABC.wName, 190, "Writ")
+  Head(ABC.wPrice, 70, "", true)
+  Head(ABC.iName, 190, "Item")
+  Head(ABC.iPrice, 76, "", true)
+  Head(ABC.total, 60, "Total", true)
+  f.lines = {}
+  f.sum = NewLabel(f, "GameFontHighlight")
+  f.info = NewLabel(f, "GameFontHighlightSmall")
+  f.info:SetWidth(620)
+  f.info:SetJustifyH("LEFT")
+
+  f.buy = CreateFrame("Button", "WritFinderBuyNext", f, "UIPanelButtonTemplate")
+  f.buy:SetSize(330, 24)
+  f.buy:RegisterForClicks("AnyDown")
+  f.buy:SetScript("OnClick", function() WF:ABClick() end)
+  f.skip = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  f.skip:SetSize(80, 24)
+  f.skip:SetText("Skip")
+  f.skip:SetScript("OnClick", function() WF:ABSkip() end)
+  f.cancel = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  f.cancel:SetSize(100, 24)
+  f.cancel:SetText("Cancel")
+  f.cancel:SetScript("OnClick", function() f:Hide() end)
+  f:SetScript("OnHide", function() WF:ABStop() end)
+  tinsert(UISpecialFrames, "WritFinderBuyFrame")
+  f:Hide()
+  AB.frame = f
+  return f
+end
+
+local function ABLine(f, i)
+  local l = f.lines[i]
+  if l then return l end
+  l = {}
+  local y = -64 - (i - 1) * 18
+  local function Cell(x, w, right)
+    local fs = NewLabel(f, "GameFontHighlightSmall")
+    fs:SetPoint("TOPLEFT", x, y)
+    fs:SetWidth(w)
+    fs:SetJustifyH(right and "RIGHT" or "LEFT")
+    if fs.SetWordWrap then fs:SetWordWrap(false) end
+    return fs
+  end
+  l.wName = Cell(ABC.wName, 190)
+  l.wPrice = Cell(ABC.wPrice, 70, true)
+  l.iName = Cell(ABC.iName, 190)
+  l.iPrice = Cell(ABC.iPrice, 76, true)
+  l.total = Cell(ABC.total, 60, true)
+  f.lines[i] = l
+  return l
+end
+
+local function Icon(id) local t = ItemIcon(id); return t and ("|T" .. t .. ":14:14|t ") or "" end
+local ICON_OK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12|t"
+local ICON_FAIL = "|TInterface\\RaidFrame\\ReadyCheck-NotReady:12:12|t"
+
+-- Zellentext fuer eine Haelfte (Writ oder Item)
+local function PartText(c, part)
+  local need, cost, st
+  if part == "writ" then need, cost, st = c.needWrit, c.writCost, c.writState
+  else need, cost, st = c.needItem, c.itemCost, c.itemState end
+  if not need then return "|cff00ff00have|r" end
+  if AB.state == "scan" then return "|cff888888...|r" end
+  if part == "item" and c.useCraft then return "|cff00ccffcraft|r" end
+  if st == "done" then return ICON_OK .. " " .. Money(cost) end
+  if st == "failed" then return ICON_FAIL .. " |cffff6060failed|r" end
+  if not cost then return "|cffff6060" .. (part == "writ" and c.writWhy or c.itemWhy or "sold out") .. "|r" end
+  return Money(cost)
+end
+
+function WF:ABRender()
+  local f = ABFrame()
+  for i, c in ipairs(AB.combos) do
+    local l = ABLine(f, i)
+    local r = c.r
+    local dim = (c.skip or c.failed) and "|cff808080" or ""
+    l.wName:SetText(Icon(c.writID) .. TIER_COLOR[r.tier] .. TIER_NAME[r.tier] .. "|r " .. dim .. r.target .. (dim ~= "" and "|r" or ""))
+    l.iName:SetText(Icon(c.itemID) .. dim .. r.target .. (c.itemQty and c.itemQty > 1 and (" x" .. c.itemQty) or "") .. (dim ~= "" and "|r" or ""))
+    l.wPrice:SetText(PartText(c, "writ"))
+    l.iPrice:SetText(PartText(c, "item"))
+    if AB.state == "scan" then l.total:SetText("")
+    elseif c.skip then l.total:SetText("|cff808080skipped|r")
+    else l.total:SetText(Money((c.writCost or 0) + (c.itemCost or 0))) end
+    for _, fs in pairs(l) do fs:Show() end
+  end
+  for i = #AB.combos + 1, #f.lines do for _, fs in pairs(f.lines[i]) do fs:Hide() end end
+
+  local bottom = -64 - #AB.combos * 18 - 10
+  f.sum:ClearAllPoints()
+  f.sum:SetPoint("TOPLEFT", ABC.wName, bottom)
+  local ws, is, nw, ni, skipped = 0, 0, 0, 0, 0
+  for _, c in ipairs(AB.combos) do
+    if c.skip then skipped = skipped + 1
+    else
+      if c.writCost then ws = ws + c.writCost; nw = nw + 1 end
+      if c.itemCost then is = is + c.itemCost; ni = ni + 1 end
+    end
+  end
+  AB.total = ws + is
+  local money = GetMoney and GetMoney() or 0
+  local short = AB.total > money
+  if AB.state == "scan" then
+    f.sum:SetText("|cff888888Checking prices on the AH...|r")
+  else
+    f.sum:SetText(string.format("%d writs: %s     %d items: %s     Total: %s%s",
+      nw, Money(ws), ni, Money(is), Money(AB.total),
+      short and "   |cffff6060not enough gold|r" or ""))
+  end
+  local info = {}
+  if skipped > 0 then info[#info + 1] = "|cffff6060" .. skipped .. " sold out:|r these writs are taken off your shopping list and route." end
+  if AB.state == "review" then
+    info[#info + 1] = "Each purchase needs one click (commodities two: buy, then confirm). You can bind a key to 'Buy next' under Key Bindings > AddOns."
+  elseif AB.state == "buying" or AB.state == "done" then
+    info[#info + 1] = "Bought items go to your mailbox. They already count as 'have' on the shopping list."
+  end
+  f.info:ClearAllPoints()
+  f.info:SetPoint("TOPLEFT", ABC.wName, bottom - 22)
+  f.info:SetText(table.concat(info, "\n"))
+  local h = -bottom + 22 + (f.info:GetStringHeight() or 12) + 56
+  f:SetHeight(math.max(180, h))
+
+  f.buy:ClearAllPoints()
+  f.buy:SetPoint("BOTTOMLEFT", 20, 18)
+  f.skip:ClearAllPoints()
+  f.skip:SetPoint("LEFT", f.buy, "RIGHT", 6, 0)
+  f.cancel:ClearAllPoints()
+  f.cancel:SetPoint("BOTTOMRIGHT", -20, 18)
+  WF:ABUpdateButtons(short)
+end
+
+function WF:ABUpdateButtons(short)
+  local f = ABFrame()
+  f.skip:Hide()
+  f.cancel:SetText("Cancel")
+  if AB.state == "scan" then
+    f.buy:SetText("Checking the AH...")
+    f.buy:Disable()
+  elseif AB.state == "review" then
+    local any = AB.total and AB.total > 0
+    f.buy:SetText(any and ("Buy for " .. Money(AB.total)) or "Nothing to buy")
+    f.buy:SetEnabled(any and not short)
+  elseif AB.state == "buying" then
+    local s = AB.steps[AB.si]
+    if not s then return end
+    local name = GetName(s.id) or ("Item " .. s.id)
+    local qty = (s.qty and s.qty > 1) and (" x" .. s.qty) or ""
+    local txt
+    if AB.busy then
+      txt = "Please wait..."
+    elseif s.kind == "commodity" and s.confirm then
+      txt = (s.priceUp and "|cffff6060Price rose!|r Confirm " or "Confirm ") .. name .. qty .. ": " .. Money(s.newTotal)
+    else
+      txt = string.format("Buy next (%d/%d): %s%s - %s", AB.si, #AB.steps, name, qty, Money(s.total))
+    end
+    f.buy:SetText(txt)
+    f.buy:SetEnabled(not AB.busy)
+    f.skip:Show()
+    f.skip:SetEnabled(not AB.busy)
+  elseif AB.state == "done" then
+    f.buy:SetText("Done")
+    f.buy:Disable()
+    f.cancel:SetText("Close")
+  end
+end
+
+------------------------------------------------------------------------
+-- 1) Suchen
+------------------------------------------------------------------------
+function WF:StartAutoBuy()
+  if not WF.ahOpen then Print("Open the auction house first.") return end
+  local C = C_AuctionHouse
+  if not (C and C.SendSearchQuery and C.MakeItemKey and C.PlaceBid) then
+    Print("Auto buy is not available on this auction house.")
+    return
+  end
+  if AB.state == "scan" or AB.state == "buying" then return end
+  local combos, ids, seen = {}, {}, {}
+  local function want(id) if id and not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
+  for _, r in ipairs(WF:ShopRows()) do
+    if not r.done and not r.bought and #combos < AB_MAX then
+      local c = { r = r, writID = r.id, itemID = r.itemID, needWrit = not r.haveWrit, needItem = not r.haveItem }
+      if c.needItem then
+        c.itemQty = r.qty - math.min(Count(r.itemID), r.qty)
+        local craft = WF:CraftFor(r.itemID, c.itemQty)
+        if craft and craft.total then c.craft = craft.total end
+        want(r.itemID)
+      end
+      if c.needWrit then want(r.id) end
+      combos[#combos + 1] = c
+    end
+  end
+  if #combos == 0 then Print("Nothing left to buy.") return end
+  AB.combos, AB.queue, AB.market, AB.qi = combos, ids, {}, 0
+  AB.state = "scan"
+  AB.busy = false
+  local f = ABFrame()
+  WF:ABRender()
+  f:Show()
+  WF:ABNextQuery()
+end
+
+function WF:ABNextQuery()
+  if AB.state ~= "scan" then return end
+  local C = C_AuctionHouse
+  if C.IsThrottledMessageSystemReady and not C.IsThrottledMessageSystemReady() then
+    C_Timer.After(0.3, function() WF:ABNextQuery() end)
+    return
+  end
+  AB.qi = AB.qi + 1
+  local id = AB.queue[AB.qi]
+  if not id then WF:ABReview() return end
+  AB.waitID = id
+  local token = {}
+  AB.waitToken = token
+  local f = ABFrame()
+  f.buy:SetText(string.format("Checking the AH... %d/%d", AB.qi, #AB.queue))
+  pcall(C.SendSearchQuery, C.MakeItemKey(id), SortPrice(), false)
+  -- keine Antwort: als "unbekannt" weiter, nicht als ausverkauft
+  C_Timer.After(6, function()
+    if AB.state == "scan" and AB.waitToken == token then
+      AB.market[id] = { timeout = true }
+      WF:ABNextQuery()
+    end
+  end)
+end
+
+function WF:ABOnSearch(event, arg1)
+  local id = AB.waitID
+  local C = C_AuctionHouse
+  local list = {}
+  if event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    if arg1 ~= id then return end
+    for i = 1, C.GetNumCommoditySearchResults(id) or 0 do
+      local info = C.GetCommoditySearchResultInfo(id, i)
+      if info and info.unitPrice and info.quantity then
+        local q = info.quantity - (info.numOwnerItems or 0)
+        if q > 0 then list[#list + 1] = { unit = info.unitPrice, qty = q } end
+      end
+    end
+    table.sort(list, function(a, b) return a.unit < b.unit end)
+    AB.market[id] = { kind = "commodity", list = (#list > 0) and list or nil }
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
+    if not (arg1 and arg1.itemID == id) then return end
+    for i = 1, C.GetNumItemSearchResults(arg1) or 0 do
+      local info = C.GetItemSearchResultInfo(arg1, i)
+      if info and info.auctionID and info.buyoutAmount and info.buyoutAmount > 0 and not info.containsOwnerItem then
+        list[#list + 1] = { auctionID = info.auctionID, price = info.buyoutAmount, qty = info.quantity or 1 }
+      end
+    end
+    table.sort(list, function(a, b) return a.price / a.qty < b.price / b.qty end)
+    AB.market[id] = { kind = "item", list = (#list > 0) and list or nil }
+  else
+    return
+  end
+  if not AB.market[id].list then WF:SetLivePrice(id, nil) end
+  AB.waitToken = nil
+  C_Timer.After(0.1, function() WF:ABNextQuery() end)
+end
+
+------------------------------------------------------------------------
+-- 2) Popup: was gekauft wird
+------------------------------------------------------------------------
+function WF:ABReview()
+  for _, c in ipairs(AB.combos) do
+    local wOK, iOK = true, true
+    if c.needWrit then
+      c.writCost, c.writWhy = ABPlan(c.writID, 1, false)
+      wOK = c.writCost ~= nil
+    end
+    if c.needItem then
+      if not c.itemID then
+        iOK, c.itemWhy = false, "unknown"
+      else
+        c.itemCost, c.itemWhy = ABPlan(c.itemID, c.itemQty, false)
+        if c.craft and (not c.itemCost or c.craft < c.itemCost) then
+          c.useCraft, c.itemCost = true, nil
+        end
+        iOK = c.itemCost ~= nil or c.useCraft
+      end
+    end
+    if wOK and iOK then
+      if c.needWrit then c.writCost, c.writPlan = ABPlan(c.writID, 1, true) end
+      if c.needItem and not c.useCraft then c.itemCost, c.itemPlan = ABPlan(c.itemID, c.itemQty, true) end
+    else
+      -- eine Haelfte fehlt: die ganze Kombi nicht kaufen
+      c.skip = true
+      if not wOK then c.writCost = nil end
+      if not iOK then c.itemCost = nil end
+    end
+  end
+  AB.state = "review"
+  WF:ABRender()
+end
+
+------------------------------------------------------------------------
+-- 3) Kaufen, ein Schritt pro Klick
+------------------------------------------------------------------------
+local function ABAddSteps(steps, c, plan)
+  if not plan then return end
+  if plan.kind == "commodity" then
+    steps[#steps + 1] = { kind = "commodity", id = plan.id, qty = plan.qty, total = plan.total, combo = c }
+  else
+    for _, a in ipairs(plan.auctions) do
+      steps[#steps + 1] = { kind = "item", id = plan.id, qty = a.qty, auctionID = a.auctionID, total = a.price, combo = c }
+    end
+  end
+end
+
+function WF:ABStartBuying()
+  -- ausverkaufte Kombis fliegen aus Einkaufsliste und Route
+  local removed = 0
+  for _, c in ipairs(AB.combos) do
+    if c.skip then WF:SetShop(c.writID, nil); removed = removed + 1 end
+  end
+  if removed > 0 then WF:UpdatePins() end
+  -- Item zuerst: ist es weg, wird der Writ gar nicht erst gekauft
+  local steps = {}
+  for _, c in ipairs(AB.combos) do
+    if not c.skip then
+      ABAddSteps(steps, c, c.itemPlan)
+      ABAddSteps(steps, c, c.writPlan)
+    end
+  end
+  AB.steps, AB.si, AB.spent, AB.bought = steps, 1, 0, 0
+  AB.state = "buying"
+  WF:ABAdvance()
+end
+
+-- naechster Schritt, Schritte von gescheiterten Kombis ueberspringen
+function WF:ABAdvance()
+  while AB.steps[AB.si] and AB.steps[AB.si].combo.failed do AB.si = AB.si + 1 end
+  if not AB.steps[AB.si] then WF:ABFinish() return end
+  WF:ABRender()
+end
+
+function WF:ABClick()
+  if AB.state == "review" then WF:ABStartBuying() return end
+  if AB.state ~= "buying" or AB.busy then return end
+  local s = AB.steps[AB.si]
+  if not s then return end
+  local C = C_AuctionHouse
+  if s.kind == "item" then
+    C.PlaceBid(s.auctionID, s.total)
+  elseif s.confirm then
+    C.ConfirmCommoditiesPurchase(s.id, s.qty)
+  else
+    C.StartCommoditiesPurchase(s.id, s.qty)
+  end
+  AB.busy = true
+  local token = {}
+  AB.busyToken = token
+  C_Timer.After(8, function()
+    if AB.state == "buying" and AB.busyToken == token and AB.busy then WF:ABStepDone(false, "no answer") end
+  end)
+  WF:ABUpdateButtons()
+end
+
+function WF:ABStepDone(ok, why)
+  local s = AB.steps[AB.si]
+  if not s then return end
+  AB.busy, AB.busyToken = false, nil
+  local c = s.combo
+  local part = (s.id == c.writID) and "writ" or "item"
+  if ok then
+    AddToMail(s.id, s.qty)
+    AB.spent = AB.spent + (s.newTotal or s.total)
+    AB.bought = AB.bought + 1
+    -- Kombi-Haelfte fertig, wenn kein weiterer Schritt fuer dieselbe Haelfte kommt
+    local more = false
+    for i = AB.si + 1, #AB.steps do
+      local n = AB.steps[i]
+      if n.combo == c and n.id == s.id then more = true end
+    end
+    if not more then c[part .. "State"] = "done" end
+  else
+    c[part .. "State"] = "failed"
+    c.failed = true
+    if s.kind == "commodity" and s.confirm == nil then pcall(C_AuctionHouse.CancelCommoditiesPurchase) end
+    Print("|cffff6060Could not buy " .. (GetName(s.id) or s.id) .. "|r" .. (why and (" (" .. why .. ")") or "") ..
+      (part == "item" and c.needWrit and c.writState ~= "done" and " - the writ is skipped too." or ""))
+  end
+  AB.si = AB.si + 1
+  WF:ABAdvance()
+end
+
+function WF:ABSkip()
+  if AB.state ~= "buying" or AB.busy then return end
+  local s = AB.steps[AB.si]
+  if not s then return end
+  if s.kind == "commodity" and s.confirm then pcall(C_AuctionHouse.CancelCommoditiesPurchase) end
+  s.combo.failed = true
+  local part = (s.id == s.combo.writID) and "writ" or "item"
+  s.combo[part .. "State"] = "failed"
+  AB.si = AB.si + 1
+  WF:ABAdvance()
+end
+
+function WF:ABOnBuyEvent(event, arg1, arg2)
+  local s = AB.steps and AB.steps[AB.si]
+  if not s then return end
+  if event == "COMMODITY_PRICE_UPDATED" and s.kind == "commodity" and AB.busy and not s.confirm then
+    -- Preis vom Server: bei Aufschlag nachfragen, sonst direkt "Confirm"
+    AB.busy, AB.busyToken = false, nil
+    s.confirm = true
+    s.newTotal = arg2 or s.total
+    s.priceUp = s.newTotal > s.total * AB_TOLERANCE + 1
+    WF:ABUpdateButtons()
+  elseif event == "COMMODITY_PRICE_UNAVAILABLE" and s.kind == "commodity" then
+    WF:ABStepDone(false, "sold out")
+  elseif event == "COMMODITY_PURCHASE_SUCCEEDED" and s.kind == "commodity" then
+    WF:ABStepDone(true)
+  elseif event == "COMMODITY_PURCHASE_FAILED" and s.kind == "commodity" then
+    WF:ABStepDone(false, "purchase failed")
+  elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" and s.kind == "item" and arg1 == s.auctionID then
+    WF:ABStepDone(true)
+  elseif event == "AUCTION_HOUSE_SHOW_ERROR" and s.kind == "item" and AB.busy then
+    WF:ABStepDone(false, "already sold")
+  end
+end
+
+function WF:ABFinish()
+  AB.state = "done"
+  local failed = 0
+  for _, c in ipairs(AB.combos) do if c.failed then failed = failed + 1 end end
+  Print(string.format("Auto buy done: %d purchases for %s%s. Everything is in your mailbox.",
+    AB.bought or 0, Money(AB.spent or 0), failed > 0 and (", " .. failed .. " writs skipped") or ""))
+  WF:ABRender()
+  WF:Refresh()
+  WF:UpdatePins()
+end
+
+function WF:ABStop()
+  if AB.state == "buying" then
+    local s = AB.steps[AB.si]
+    if s and s.kind == "commodity" and s.confirm then pcall(C_AuctionHouse.CancelCommoditiesPurchase) end
+    Print("Auto buy stopped.")
+    WF:Refresh()
+    WF:UpdatePins()
+  end
+  AB.state, AB.busy, AB.waitToken, AB.busyToken = nil, false, nil, nil
+  if AB.frame and AB.frame:IsShown() then AB.frame:Hide() end
+end
+
+local abEv = CreateFrame("Frame")
+for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
+  "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED",
+  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_PURCHASE_COMPLETED", "AUCTION_HOUSE_SHOW_ERROR",
+  "AUCTION_HOUSE_CLOSED" }) do
+  pcall(abEv.RegisterEvent, abEv, e)
+end
+abEv:SetScript("OnEvent", function(_, event, arg1, arg2)
+  if event == "AUCTION_HOUSE_CLOSED" then
+    if AB.state then WF:ABStop() end
+  elseif AB.state == "scan" then
+    WF:ABOnSearch(event, arg1)
+  elseif AB.state == "buying" then
+    WF:ABOnBuyEvent(event, arg1, arg2)
+  end
+end)
+
+BINDING_HEADER_WRITFINDER = "WritFinder"
+_G["BINDING_NAME_CLICK WritFinderBuyNext:LeftButton"] = "Auto buy: buy next"
 
 ------------------------------------------------------------------------
 -- Alle versiegelten Crates auf einmal abgeben (wie Questie-Autoquesting)
@@ -4232,6 +5048,9 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     WritFinderDB.hard = WritFinderDB.hard or {}
     WritFinderDB.done = WritFinderDB.done or {}
     WritFinderDB.shop = WritFinderDB.shop or {}
+    WritFinderDB.inMail = WritFinderDB.inMail or {}
+    WritFinderDB.look = nil
+    WritFinderDB.style = WritFinderDB.style or {}
     if WritFinderDB.shopRoute == nil then WritFinderDB.shopRoute = true end
     if WritFinderDB.mapPins == nil then WritFinderDB.mapPins = true end
     if (WritFinderDB.seedVersion or 0) < 1 then
@@ -4253,6 +5072,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     WF:Refresh()
   elseif event == "AUCTION_HOUSE_CLOSED" then
     WF.ahOpen = false
+    WF:CancelGoneCheck()
     WF:Refresh()
   elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
     WF:ProcessReplicate()
@@ -4296,6 +5116,8 @@ SlashCmdList["WRITFINDER"] = function(msg)
   msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
   if msg == "scan" then
     WF:StartScan()
+  elseif msg == "buy" then
+    WF:StartAutoBuy()
   elseif msg == "minimap" then
     WF:ToggleMinimap()
   elseif msg == "map" then
@@ -4309,7 +5131,7 @@ SlashCmdList["WRITFINDER"] = function(msg)
     Print("Saved prices cleared.")
     WF:Refresh()
   elseif msg == "help" then
-    Print("/writs = toggle window (tabs Writs and Crates), /writs scan = scan AH (AH must be open), /writs map = toggle map icons, /writs minimap = show/hide the minimap button, /writs reset = clear prices")
+    Print("/writs = toggle window (tabs Writs and Crates), /writs scan = scan AH (AH must be open), /writs buy = buy the shopping list (AH must be open), /writs map = toggle map icons, /writs minimap = show/hide the minimap button, /writs reset = clear prices")
   else
     WF:Toggle()
   end
