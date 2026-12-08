@@ -2,10 +2,11 @@
 ## Title: WritFinder
 ## Notes: Cheapest Craftsman's Writs per reputation and Waylaid Crates per Merchant's Favor, with turn-in locations, a shopping list and a route on the map
 ## Author: thivo
-## Version: 1.6
+## Version: @project-version@
 ## SavedVariables: WritFinderDB
 ## OptionalDeps: Auctionator, QuestieDB, Questie, OpenMap, GatherMate2, RXPGuides, TomTom
 ## IconTexture: Interface\Icons\INV_Scroll_03
+## X-Curse-Project-ID:
 
 Libs\LibStub.lua
 Libs\CallbackHandler-1.0.lua
