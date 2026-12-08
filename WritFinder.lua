@@ -1326,7 +1326,7 @@ local function HookRoute()
   routeHooked = true
   if WorldMapFrame.OnMapChanged then hooksecurefunc(WorldMapFrame, "OnMapChanged", function() WF:DrawRoute() end) end
   WorldMapFrame:HookScript("OnShow", function() WF:UpdatePins() end)
-  WorldMapFrame:HookScript("OnHide", function() HidePinMenu() end)
+  WorldMapFrame:HookScript("OnHide", function() WF.HidePinMenu() end)
   local canvas = WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas()
   if canvas then canvas:HookScript("OnSizeChanged", function() WF:DrawRoute() end) end
   local OM = _G.OpenMapAPI
