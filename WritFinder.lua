@@ -160,6 +160,11 @@ local function Print(msg)
   print("|cff33ff99WritFinder:|r " .. tostring(msg))
 end
 
+-- /writs debug: zeigt, was die AH-Suche sieht
+function WF.Debug(msg)
+  if WritFinderDB and WritFinderDB.debug then print("|cff888888WritFinder debug:|r " .. tostring(msg)) end
+end
+
 local function GetName(id)
   if C_Item and C_Item.GetItemNameByID then
     local n = C_Item.GetItemNameByID(id)
@@ -210,6 +215,41 @@ end
 local function Count(id)
   if not id then return 0 end
   return BagCount(id) + MailCount(id)
+end
+
+-- Wo liegt es: Taschen, Bank, Briefkasten (gekauft, noch nicht abgeholt)
+function WF.Where(id)
+  local all = BagCount(id)
+  local bags = all
+  if C_Item and C_Item.GetItemCount then bags = C_Item.GetItemCount(id, false) or 0
+  elseif GetItemCount then bags = GetItemCount(id, false) or 0 end
+  return bags, math.max(0, all - bags), MailCount(id)
+end
+
+-- "hast du" fuer eine Zelle: gruen, wenn genug in den Taschen ist, sonst blau mit dem Ort
+function WF.HaveText(id, need, word)
+  local bags, bank = WF.Where(id)
+  need = need or 1
+  if bags >= need then return "|cff00ff00" .. (word or "you have it") .. "|r" end
+  local rest = need - bags
+  local fromBank = math.min(bank, rest)
+  local where
+  if fromBank > 0 and rest > fromBank then where = "bank + mail"
+  elseif fromBank > 0 then where = "bank" else where = "mail" end
+  if bags > 0 then where = "bags + " .. where end
+  return "|cff00ccffin " .. where .. "|r"
+end
+
+-- Mengenangabe "(have 12)", mit dem Teil, der nicht in den Taschen liegt
+function WF.HaveCount(id, have)
+  local bags, bank = WF.Where(id)
+  local rest = have - math.min(bags, have)
+  local b = math.min(bank, rest)
+  local m = rest - b
+  local out = "|cff999999(have " .. have .. "|r"
+  if b > 0 then out = out .. "|cff999999, |r|cff00ccff" .. b .. " in bank|r" end
+  if m > 0 then out = out .. "|cff999999, |r|cff00ccff" .. m .. " in mail|r" end
+  return out .. "|cff999999)|r"
 end
 
 local function Money(c)
@@ -263,6 +303,24 @@ end
 
 local function PriceByID(id)
   return (PriceSource(id))
+end
+
+-- Gerade bei einer AH-Suche als ausverkauft erkannt (und seitdem nicht wieder gesehen)
+function WF.JustGone(id)
+  local t = id and WritFinderDB.priceTime and WritFinderDB.priceTime[id]
+  return t and not WritFinderDB.prices[id] and (time() - t) < STALE_AFTER or false
+end
+
+-- Writ ohne Item kaufen verhindern: Item weder in den Taschen noch im AH (oder herstellbar)
+function WF.ItemMissing(r)
+  return r and not r.haveItem and not r.itemPrice or false
+end
+
+function WF.WritTip(r)
+  if WF.ItemMissing(r) then
+    return "Search writ on AH\n|cffff6060Item not on the AH - buy the item first.|r"
+  end
+  return "Search writ on AH"
 end
 
 local function IDByName(name)
@@ -817,25 +875,34 @@ end
 local function Filter()
   local f = WritFinderDB.filter
   if not f then
-    f = { J = true, E = true, A = true, zone = nil, showMissing = false, hideHard = true }
+    f = { J = true, E = true, A = true, zones = {}, showMissing = false, hideHard = true }
     WritFinderDB.filter = f
   end
   if f.hideHard == nil then f.hideHard = true end
+  if not f.zones then
+    f.zones = {}
+    if f.zone then f.zones[f.zone == "Unbekannt" and UNKNOWN_ZONE or f.zone] = true end
+  end
+  f.zone = nil
   return f
 end
+
+local PF = { off = false }   -- Preisfilter; PF.off: nicht anwenden (Preisskala, Rep-Tab)
 
 -- ignoreZone = true fuer die Zaehlung im Zonen-Menue
 function WF:Compute(ignoreZone)
   pcall(WF.LearnBags, WF)
   local f = Filter()
   local rows, missing, hidden = {}, {}, 0
+  local check = not PF.off and PF.Check and PF.Check(f)
+  local priceHidden = 0
   for id = FIRST_WRIT, LAST_WRIT do
     local tier = TierOf(id)
     if tier and f[tier] then
       local target = TargetName(id)
       if target then
         local loc = Loc(id)
-        if ignoreZone or not f.zone or f.zone == loc.zone then
+        if ignoreZone or next(f.zones) == nil or f.zones[loc.zone or UNKNOWN_ZONE] then
           local qty = QTY[id] or 1
           local haveWrit = Count(id) > 0
           local writPrice
@@ -861,9 +928,14 @@ function WF:Compute(ignoreZone)
               if itemPrice then
                 row.total = writPrice + itemPrice * qty
                 row.perRep = row.total / REP[tier]
-                rows[#rows + 1] = row
               else
                 row.writPerRep = writPrice / REP[tier]
+              end
+              if check and not check(row) then
+                priceHidden = priceHidden + 1
+              elseif itemPrice then
+                rows[#rows + 1] = row
+              else
                 missing[#missing + 1] = row
               end
             end
@@ -880,7 +952,7 @@ function WF:Compute(ignoreZone)
     if a.done ~= b.done then return not a.done end
     return a.writPerRep < b.writPerRep
   end)
-  return rows, missing, hidden
+  return rows, missing, hidden, priceHidden
 end
 
 local function ZoneList()
@@ -953,10 +1025,13 @@ local RATING = {
 
 local function PerRepList()
   local f = Filter()
-  local saved = { J = f.J, E = f.E, A = f.A, zone = f.zone, hideHard = f.hideHard }
-  f.J, f.E, f.A, f.zone, f.hideHard = true, true, true, nil, false
+  local saved = { J = f.J, E = f.E, A = f.A, zones = f.zones, hideHard = f.hideHard }
+  f.J, f.E, f.A, f.zones, f.hideHard = true, true, true, {}, false
+  local was = PF.off
+  PF.off = true
   local ok, rows = pcall(WF.Compute, WF, true)
-  f.J, f.E, f.A, f.zone, f.hideHard = saved.J, saved.E, saved.A, saved.zone, saved.hideHard
+  PF.off = was
+  f.J, f.E, f.A, f.zones, f.hideHard = saved.J, saved.E, saved.A, saved.zones, saved.hideHard
   local list = {}
   if ok and rows then
     for _, r in ipairs(rows) do
@@ -994,6 +1069,48 @@ end
 local function RatingShort(rating)
   if not rating then return "" end
   return string.format("|cff%02x%02x%02x%s|r", rating.rgb[1], rating.rgb[2], rating.rgb[3], rating.short)
+end
+
+-- Preisfilter: f.maxPrice (Kupfer, Writ + Item) und f.rate[1..5] (false = Kategorie aus, 1 = Great)
+function PF.RateOn(f)
+  if not f.rate then return false end
+  for i = 1, #RATING do if f.rate[i] == false then return true end end
+  return false
+end
+
+function PF.On()
+  local f = Filter()
+  return (f.maxPrice ~= nil) or PF.RateOn(f)
+end
+
+function PF.Check(f)
+  local max = f.maxPrice
+  local rateOn = PF.RateOn(f)
+  if not max and not rateOn then return nil end
+  local list = rateOn and PerRepList() or nil
+  return function(row)
+    local cost = row.total or row.writPrice
+    if max and cost and cost > max then return false end
+    if list then
+      local r = RatingFor(MarketPerRep(row.id), list)
+      if r and f.rate[6 - r.bars] == false then return false end
+    end
+    return true
+  end
+end
+
+function PF.Text()
+  local f = Filter()
+  local parts = {}
+  if f.maxPrice then parts[#parts + 1] = "max " .. Money(f.maxPrice) end
+  if PF.RateOn(f) then
+    local on = {}
+    for i, r in ipairs(RATING) do if f.rate[i] ~= false then on[#on + 1] = RatingShort(r) end end
+    if #on == 0 then parts[#parts + 1] = "|cffff6060no rating|r"
+    elseif #on <= 2 then parts[#parts + 1] = table.concat(on, ", ")
+    else parts[#parts + 1] = #on .. " of " .. #RATING .. " ratings" end
+  end
+  return (#parts > 0) and table.concat(parts, ", ") or "any"
 end
 
 -- Rechte Spalte im Kontextmenue: Preis plus kurze Einordnung, oder Status
@@ -1255,6 +1372,14 @@ end
 
 -- stops: { {key=..., pt=...}, ... } -> gleiche Liste in Routen-Reihenfolge
 local function OrderStops(stops)
+  -- mit Fluegen und Schiffen: nach Reisezeit (Travel.lua)
+  WF.routeTotal, WF.routeCost = nil, nil
+  if WF.Travel and WF.Travel.Enabled() then
+    local ok, route = pcall(WF.Travel.OrderStops, stops)
+    if ok and route then WF.routeTotal, WF.routeCost = WF.Travel.total, WF.Travel.totalCost; return route end
+    WF.Debug(not ok and ("route error: " .. tostring(route)) or "route: no world position for a stop, ordering by distance")
+  end
+  for _, st in ipairs(stops) do st.legs, st.hint, st.secs = nil, nil, nil end
   local n = #stops
   if n <= 1 then return stops end
   local start = PlayerPoint()
@@ -1335,33 +1460,94 @@ function WF:DrawRoute()
   local top = (OM and OM.ArtTopLevel and OM.ArtTopLevel()) or canvas:GetFrameLevel()
   routeFrame:SetFrameLevel((top or 1) + 5)
   for _, l in ipairs(routeLines) do l:Hide() end
-  if not WritFinderDB.shopRoute or not WorldMapFrame:IsShown() then return end
+  local why = not WritFinderDB.shopRoute and "route is off" or (not WorldMapFrame:IsShown() and "WorldMapFrame not shown")
+    or (#WF.routeStops < 1 and "no stops") or nil
+  if why then
+    if WritFinderDB.debug and why ~= WF.lastRouteInfo then WF.lastRouteInfo = why; WF.Debug("route not drawn: " .. why) end
+    return
+  end
   local stops = WF.routeStops
-  if #stops < 2 then return end
   local w, h = canvas:GetWidth(), canvas:GetHeight()
   local scale = (canvas.GetScale and canvas:GetScale()) or 1
   local thick = math.max(1, 3 * Look("routeWidth") / (scale > 0 and scale or 1))
   local alpha = Look("routeAlpha")
   local li = 0
-  for i = 1, #stops - 1 do
-    local s1, s2 = stops[i], stops[i + 1]
-    if s1.pt and s2.pt and s1.pt.inst == s2.pt.inst then
-      local x1, y1 = CanvasPos(s1.mapID, s1.x, s1.y)
-      local x2, y2 = CanvasPos(s2.mapID, s2.x, s2.y)
+  local miss = {}           -- /writs debug: was nicht gezeichnet werden konnte
+  -- ein Strich (gestrichelt: Schiff, Zeppelin, Bahn)
+  local function seg(x1, y1, x2, y2, r, g, b, dashed)
+    local ax, ay, bx, by = x1 * w, -y1 * h, x2 * w, -y2 * h
+    local pieces = 1
+    if dashed then
+      local len = math.sqrt((bx - ax) ^ 2 + (by - ay) ^ 2)
+      pieces = math.min(80, math.max(1, math.floor(len / (12 / (scale > 0 and scale or 1)))))
+    end
+    for k = 0, pieces - 1, dashed and 2 or 1 do
+      local t1, t2 = k / pieces, (k + 1) / pieces
+      li = li + 1
+      local line = routeLines[li]
+      if not line then
+        line = routeFrame:CreateLine(nil, "OVERLAY")
+        routeLines[li] = line
+      end
+      line:SetColorTexture(r, g, b, alpha)
+      line:SetThickness(thick)
+      line:SetStartPoint("TOPLEFT", canvas, ax + (bx - ax) * t1, ay + (by - ay) * t1)
+      line:SetEndPoint("TOPLEFT", canvas, ax + (bx - ax) * t2, ay + (by - ay) * t2)
+      line:Show()
+    end
+  end
+  local TV = WF.Travel
+  -- mit Fluegen und Schiffen: jeder Abschnitt fuer sich (gelb laufen, blau fliegen, gestrichelt fahren)
+  local function legLines(legs)
+    for _, l in ipairs(legs) do
+      local m1, a1, b1 = TV.MapPos(l.a)
+      local m2, a2, b2 = TV.MapPos(l.b)
+      local x1, y1, x2, y2
+      if m1 then x1, y1 = CanvasPos(m1, a1, b1) end
+      if m2 then x2, y2 = CanvasPos(m2, a2, b2) end
       if x1 and x2 then
-        li = li + 1
-        local line = routeLines[li]
-        if not line then
-          line = routeFrame:CreateLine(nil, "OVERLAY")
-          routeLines[li] = line
-        end
-        line:SetColorTexture(1, 0.82, 0, alpha)
-        line:SetThickness(thick)
-        line:SetStartPoint("TOPLEFT", canvas, x1 * w, -y1 * h)
-        line:SetEndPoint("TOPLEFT", canvas, x2 * w, -y2 * h)
-        line:Show()
+        if l.kind == "walk" then seg(x1, y1, x2, y2, 1, 0.82, 0)
+        elseif l.kind == "fly" then seg(x1, y1, x2, y2, 0.35, 0.75, 1)
+        else seg(x1, y1, x2, y2, 0.75, 0.9, 1, true) end
+      end
+      if not (x1 and x2) then
+        miss[#miss + 1] = l.kind .. " " .. tostring(m1) .. (x1 and "" or "!") .. ">" .. tostring(m2) .. (x2 and "" or "!")
       end
     end
+  end
+  -- von dir zum ersten Stopp
+  local first = stops[1]
+  if first.legs and TV then
+    legLines(first.legs)
+  elseif C_Map and C_Map.GetBestMapForUnit then
+    local pm = C_Map.GetBestMapForUnit("player")
+    local pp = pm and C_Map.GetPlayerMapPosition(pm, "player")
+    if pp then
+      local px, py = pp:GetXY()
+      local x1, y1
+      if px then x1, y1 = CanvasPos(pm, px, py) end
+      local x2, y2 = CanvasPos(first.mapID, first.x, first.y)
+      if x1 and x2 then seg(x1, y1, x2, y2, 1, 0.82, 0) end
+      if not (x1 and x2) then miss[#miss + 1] = "you " .. tostring(pm) .. (x1 and "" or "!") .. ">" .. tostring(first.mapID) .. (x2 and "" or "!") end
+    end
+  end
+  for i = 1, #stops - 1 do
+    local s1, s2 = stops[i], stops[i + 1]
+    if s2.legs and TV then
+      legLines(s2.legs)
+    elseif s1.pt and s2.pt and s1.pt.inst == s2.pt.inst then
+      local x1, y1 = CanvasPos(s1.mapID, s1.x, s1.y)
+      local x2, y2 = CanvasPos(s2.mapID, s2.x, s2.y)
+      if x1 and x2 then seg(x1, y1, x2, y2, 1, 0.82, 0) end
+    end
+  end
+  if WritFinderDB.debug then
+    local info = "route on map " .. tostring(WorldMapFrame:GetMapID())
+      .. ((OM and OM.IsStitched and OM.IsStitched()) and " (OpenMap stitched)" or "")
+      .. ": " .. #stops .. " stops, first via " .. (first.legs and (#first.legs .. " legs") or "a straight line")
+      .. ", " .. li .. " lines" .. (WF.Travel and "" or ", no travel data")
+      .. (#miss > 0 and (", not drawn: " .. table.concat(miss, ", ") .. " (! = not placeable)") or "")
+    if info ~= WF.lastRouteInfo then WF.lastRouteInfo = info; WF.Debug(info) end
   end
 end
 
@@ -1632,14 +1818,26 @@ function WF:UpdatePins()
       stops[#stops + 1] = { group = g, pt = pt, mapID = g.loc.mapID, x = g.loc.x, y = g.loc.y }
     end
   end
+  local nShop = 0
+  for _ in pairs(shopIds) do nShop = nShop + 1 end
   stops = OrderStops(stops)
+  if WritFinderDB.debug then
+    local info = "pins: " .. nShop .. " shop writs, " .. #order .. " places, " .. #stops .. " route stops"
+      .. (stops[1] and (stops[1].legs and (", travel route (" .. WF.Travel.Clock(WF.routeTotal) .. ")") or ", no travel route") or "")
+      .. (hbd and "" or ", no HereBeDragons")
+    if info ~= WF.lastStopInfo then WF.lastStopInfo = info; WF.Debug(info) end
+  end
   for i, st in ipairs(stops) do st.group.routeIndex = i end
   WF.routeStops = stops
-  WF.routeOrder = {}
+  WF.routeOrder, WF.routeStop = {}, {}
   for i, st in ipairs(stops) do
-    for _, w in ipairs(st.group.writs) do if w.shop then WF.routeOrder[w.id] = i end end
+    for _, w in ipairs(st.group.writs) do
+      if w.shop then WF.routeOrder[w.id], WF.routeStop[w.id] = i, st end
+    end
   end
 
+  -- (abgefangen: ein Fehler hier liess bisher Badges, Symbole und Linien still verschwinden)
+  local okPins, errPins = pcall(function()
   if hbd then
     local showFlag = HBD_PINS_WORLDMAP_SHOW_CONTINENT or 2
     local wi, mi = 0, 0
@@ -1656,9 +1854,19 @@ function WF:UpdatePins()
         pcall(hbd.AddMinimapIconMap, hbd, WF, mp, g.loc.mapID, g.loc.x, g.loc.y, true, true)
       end
     end
+    -- Flugmeister und Anleger auf dem Weg (Travel.lua)
+    if WF.Travel and #stops > 0 then
+      local ok, n = pcall(WF.Travel.AddHubPins, hbd, WF, stops, showFlag)
+      local info = "route: " .. #stops .. " stops, " .. (ok and tostring(n) or ("error " .. tostring(n))) .. " flight/ship icons"
+        .. (stops[1].legs and "" or ", no travel route")
+      if info ~= WF.lastPinInfo then WF.lastPinInfo = info; WF.Debug(info) end
+    end
   end
+  end)
+  if not okPins then WF.Debug("map icons error: " .. tostring(errPins)) end
   HookRoute()
-  WF:DrawRoute()
+  local okDraw, errDraw = pcall(WF.DrawRoute, WF)
+  if not okDraw then WF.Debug("route line error: " .. tostring(errDraw)) end
 end
 
 function WF:ShowOnMap(r)
@@ -1706,6 +1914,18 @@ local function RegisterOpenMap()
     section = "WritFinder",
     onRightClick = function() WF:Toggle() end,
     rightClickTip = "open WritFinder",
+  })
+  -- Preisfilter: leuchtet, solange er aktiv ist; Klick oeffnet das Fenster an der Karte
+  pcall(OM.RegisterMenuToggle, "WritFinder", {
+    id = "writprice",
+    label = "Price filter",
+    get = function() return PF.On() end,
+    set = function() WF:TogglePriceMenu() end,
+    icon = "Interface\\Icons\\INV_Misc_Coin_01",
+    tab = "show",
+    section = "WritFinder",
+    onRightClick = function() WF:ClearPriceFilter() end,
+    rightClickTip = "clear the price filter",
   })
 end
 
@@ -1796,7 +2016,7 @@ function WF:SearchAH(names, fromShop)
     local ok = pcall(api.MultiSearchExact, "WritFinder", list)
     if ok then
       Print("Searching the AH: " .. table.concat(list, ", "))
-      WF:StartGoneCheck(list, fromShop)
+      WF:StartGoneCheck(list, fromShop, true)
       return true
     end
   end
@@ -1835,6 +2055,15 @@ end
 local function WritItemName(r)
   return GetName(r.id) or ("Craftsman's Writ: " .. r.target)
 end
+
+function WF.WritClick(r)
+  if not WF.ahOpen then Print("Open the auction house first.") return end
+  if WF.ItemMissing(r) then
+    Print((r.target or "The item") .. " is not on the AH - writ not searched, so you don't buy a writ without its item.")
+    return
+  end
+  WF:SearchAH({ WritItemName(r) })
+end
 local COLS = {
   { key = "perRep", title = "Gold/Rep", x = 22,  w = 70 },
   { key = "tier",   title = "Tier",    x = 94,  w = 70 },
@@ -1858,6 +2087,18 @@ local function SetFlatBg(f, r, g, b, a)
   t:SetAllPoints()
   t:SetColorTexture(r, g, b, a)
   return t
+end
+
+-- 1-Pixel-Rahmen fuer Popups
+function WF.Outline(f)
+  local sides = { { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" }, { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }
+  for i, s in ipairs(sides) do
+    local t = f:CreateTexture(nil, "BORDER")
+    t:SetColorTexture(0.6, 0.6, 0.6, 1)
+    t:SetPoint(s[1])
+    t:SetPoint(s[2])
+    if i <= 2 then t:SetHeight(1) else t:SetWidth(1) end
+  end
 end
 
 local function NewCheck(parent, label, checked, onClick)
@@ -1961,10 +2202,19 @@ local function ShowRowTooltip(row)
   GameTooltip:AddDoubleLine("Reputation:", REP[r.tier] .. " (" .. TIER_NAME[r.tier] .. ")", 1, 0.82, 0, 1, 1, 1)
   if r.qty > 1 then GameTooltip:AddDoubleLine("Quantity:", r.qty .. "x " .. r.target, 1, 0.82, 0, 1, 1, 1) end
   if WF:InShop(r.id) then GameTooltip:AddLine("On your shopping list" .. ((WF.routeOrder and WF.routeOrder[r.id]) and (" (stop " .. WF.routeOrder[r.id] .. ")") or "") .. ".", 1, 0.82, 0) end
+  local stop = WF.routeStop and WF.routeStop[r.id]
+  if stop and stop.secs and WF.Travel then
+    local from = (WF.routeOrder[r.id] == 1) and "from where you are" or "from the stop before"
+    GameTooltip:AddLine("Getting there: " .. (stop.hint or "walk or ride") .. " (about " .. WF.Travel.Clock(stop.secs) .. " " .. from .. ")", 0.55, 0.8, 1, true)
+    if stop.flyCost and stop.flyCost > 0 then GameTooltip:AddDoubleLine("Flight cost:", Money(stop.flyCost), 0.55, 0.8, 1, 1, 1, 1) end
+  end
   if r.done then GameTooltip:AddLine("Turned in today: no rep until the daily reset (in " .. ResetInText(r.id) .. ").", 0.2, 1, 0.2, true) end
   if r.hard then GameTooltip:AddLine("Marked as HARD.", 1, 0.25, 0.25) end
-  if r.haveWrit then GameTooltip:AddLine("You already have the writ.", 0, 1, 0) end
-  if r.haveItem then GameTooltip:AddLine("You already have the item.", 0, 1, 0) end
+  if r.haveWrit then GameTooltip:AddLine("You already have the writ: " .. WF.HaveText(r.id, 1, "in your bags"), 0, 1, 0) end
+  if r.haveItem then
+    local iid = IDByName(r.target)
+    GameTooltip:AddLine("You already have the item: " .. (iid and WF.HaveText(iid, r.qty, "in your bags") or ""), 0, 1, 0)
+  end
   local wAge = not r.haveWrit and PriceAgeText(r.id)
   local itemIDx = IDByName(r.target)
   local iAge = not r.haveItem and not r.crafted and itemIDx and PriceAgeText(itemIDx)
@@ -2135,10 +2385,7 @@ local function CreateRow(parent, index)
     end
     WF:Refresh()
   end)
-  row.btnWrit = ActionButton(746, function() return "Search writ on AH" end, function(r)
-    if not WF.ahOpen then Print("Open the auction house first.") return end
-    WF:SearchAH({ WritItemName(r) })
-  end)
+  row.btnWrit = ActionButton(746, WF.WritTip, WF.WritClick)
   row.btnItem = ActionButton(768, function() return "Search item on AH" end, function(r)
     if not WF.ahOpen then Print("Open the auction house first.") return end
     WF:SearchAH({ r.target })
@@ -2187,17 +2434,18 @@ local function FillRow(row, r)
   row.btnMap.tex:SetDesaturated(not hasLoc)
   row.btnMap:SetAlpha(hasLoc and 1 or 0.5)
   row.btnWrit.tex:SetTexture(ItemIcon(r.id) or ICON_SCROLL)
-  row.btnWrit.tex:SetDesaturated(not WF.ahOpen)
-  row.btnWrit:SetAlpha(WF.ahOpen and 1 or 0.5)
+  local writOK = WF.ahOpen and not WF.ItemMissing(r)
+  row.btnWrit.tex:SetDesaturated(not writOK)
+  row.btnWrit:SetAlpha(writOK and 1 or 0.5)
   local itemID = IDByName(r.target)
   row.btnItem.tex:SetTexture(ItemIcon(itemID) or ICON_UNKNOWN)
   row.btnItem.tex:SetDesaturated(not WF.ahOpen)
   row.btnItem:SetAlpha(WF.ahOpen and 1 or 0.5)
-  local dim = r.done and 0.45 or 1
+  local grey = not r.total
+  local dim = r.done and 0.45 or (grey and 0.6 or 1)
   for _, fs in pairs(row.cols) do fs:SetAlpha(dim) end
   row.icon:SetAlpha(dim)
   local c = row.cols
-  local grey = not r.total
   if r.hard then
     row.icon:SetTexture(ICON_SKULL)
     row.icon:Show()
@@ -2211,12 +2459,15 @@ local function FillRow(row, r)
   c.tier:SetText(TIER_COLOR[r.tier] .. TIER_NAME[r.tier] .. "|r")
   local nameColor = r.hard and "|cffff6060" or (grey and "|cff999999" or "|cffffffff")
   c.target:SetText(nameColor .. r.target .. "|r")
-  c.writ:SetText(r.haveWrit and "|cff00ff00you have it|r" or Money(r.writPrice))
+  c.writ:SetText(r.haveWrit and WF.HaveText(r.id, 1) or Money(r.writPrice))
   local itemTxt
-  if r.haveItem then itemTxt = "|cff00ff00you have it|r"
+  if r.haveItem then
+    local iid = IDByName(r.target)
+    itemTxt = iid and WF.HaveText(iid, r.qty) or "|cff00ff00you have it|r"
   elseif r.itemPrice then
     itemTxt = (r.crafted and ("|T" .. ProfIcon(r.craft and r.craft.prof) .. ":12:12:0:0:64:64:5:59:5:59|t ") or "") ..
       Money(r.itemPrice) .. (r.qty > 1 and (" x" .. r.qty) or "")
+  elseif WF.JustGone(itemID) then itemTxt = "|cffff6060sold out|r"
   else itemTxt = "|cffff6060not on AH|r" end
   c.item:SetText(itemTxt)
   c.total:SetText(r.total and Money(r.total) or "|cff888888-|r")
@@ -2227,63 +2478,122 @@ local function FillRow(row, r)
   c.zone:SetText(zc .. zoneTxt .. "|r")
 end
 
-function WF:ToggleZoneMenu(anchor)
-  if not zoneMenu then
-    zoneMenu = CreateFrame("Frame", "WritFinderZoneMenu", frame)
-    zoneMenu:SetFrameStrata("FULLSCREEN_DIALOG")
-    zoneMenu:EnableMouse(true)
-    SetFlatBg(zoneMenu, 0.05, 0.05, 0.05, 0.95)
-    zoneMenu.buttons = {}
-  end
-  if zoneMenu:IsShown() then zoneMenu:Hide() return end
+------------------------------------------------------------------------
+-- Preisfilter-Fenster (Writs-Tab und OpenMap)
+------------------------------------------------------------------------
 
-  local entries = { "" }
-  for _, z in ipairs(ZoneList()) do entries[#entries + 1] = z end
-  local perCol = math.ceil(#entries / 3)
+function WF:PriceFilterChanged()
+  WF:Refresh()
+  WF:UpdatePins()
+  local OM = _G.OpenMapAPI
+  if OM and OM.RefreshMenuToggles then pcall(OM.RefreshMenuToggles) end
+  if PF.menu and PF.menu:IsShown() then PF.menu:Sync() end
+end
 
-  local counts, total = {}, 0
-  local rows, missing = WF:Compute(true)
+function WF:ClearPriceFilter()
   local f = Filter()
-  for _, r in ipairs(rows) do counts[r.zone] = (counts[r.zone] or 0) + 1; total = total + 1 end
-  if f.showMissing then
-    for _, r in ipairs(missing) do counts[r.zone] = (counts[r.zone] or 0) + 1; total = total + 1 end
-  end
+  f.maxPrice, f.rate = nil, nil
+  WF:PriceFilterChanged()
+end
 
-  for i, key in ipairs(entries) do
-    local b = zoneMenu.buttons[i]
-    if not b then
-      b = CreateFrame("Button", nil, zoneMenu)
-      b:SetSize(180, 18)
-      local hl = b:CreateTexture(nil, "HIGHLIGHT")
-      hl:SetAllPoints()
-      hl:SetColorTexture(1, 1, 1, 0.15)
-      b.label = NewLabel(b, "GameFontHighlightSmall")
-      b.label:SetPoint("LEFT", 4, 0)
-      b:SetScript("OnClick", function(self)
-        Filter().zone = (self.zoneKey ~= "") and self.zoneKey or nil
-        zoneMenu:Hide()
-        WF:Refresh()
-        WF:UpdatePins()
+-- anchor = Button im Fenster; ohne anchor (von der Karte) an der Maus
+function WF:TogglePriceMenu(anchor)
+  if not PF.menu then
+    local m = CreateFrame("Frame", "WritFinderPriceMenu", UIParent)
+    m:SetFrameStrata("FULLSCREEN_DIALOG")
+    m:SetClampedToScreen(true)
+    m:EnableMouse(true)
+    m:SetSize(300, 200)
+    SetFlatBg(m, 0.05, 0.05, 0.05, 0.95)
+    WF.Outline(m)
+    local title = NewLabel(m, "GameFontNormal", "Price filter")
+    title:SetPoint("TOPLEFT", 10, -9)
+    local close = CreateFrame("Button", nil, m, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", 2, 2)
+
+    -- Hoechstpreis
+    local ml = NewLabel(m, "GameFontHighlightSmall", "Max per writ (writ + item):")
+    ml:SetPoint("TOPLEFT", 10, -32)
+    local eb = CreateFrame("EditBox", nil, m, "InputBoxTemplate")
+    eb:SetSize(46, 18)
+    eb:SetPoint("LEFT", ml, "RIGHT", 12, 0)
+    eb:SetAutoFocus(false)
+    eb:SetMaxLetters(6)
+    local gl = NewLabel(m, "GameFontHighlightSmall", "g")
+    gl:SetPoint("LEFT", eb, "RIGHT", 3, 0)
+    eb:SetScript("OnEnterPressed", function(self)
+      local g = tonumber(((self:GetText() or ""):gsub(",", ".")))
+      Filter().maxPrice = (g and g > 0) and math.floor(g * 10000 + 0.5) or nil
+      self:ClearFocus()
+      WF:PriceFilterChanged()
+    end)
+    eb:SetScript("OnEscapePressed", function(self) self:ClearFocus(); m:Sync() end)
+    m.eb = eb
+    local prev
+    for _, g in ipairs({ 1, 2, 5, 10, false }) do
+      local b = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
+      b:SetSize(g and 44 or 50, 20)
+      b:SetText(g and (g .. "g") or "any")
+      if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 10, -52) end
+      b:SetScript("OnClick", function()
+        Filter().maxPrice = g and g * 10000 or nil
+        WF:PriceFilterChanged()
       end)
-      zoneMenu.buttons[i] = b
+      prev = b
     end
-    local col = math.floor((i - 1) / perCol)
-    local rowi = (i - 1) % perCol
-    b:ClearAllPoints()
-    b:SetPoint("TOPLEFT", 8 + col * 184, -8 - rowi * 18)
-    b.zoneKey = key
-    local z = (key ~= "") and key or nil
-    local n = z and (counts[z] or 0) or total
-    local color = (n > 0) and "|cffffffff" or "|cff777777"
-    local mark = (f.zone == z) and "|cffffd100> |r" or ""
-    b.label:SetText(mark .. color .. (z or "All zones") .. " (" .. n .. ")|r")
-    b:Show()
+
+    -- Preiskategorien wie auf den Karten-Symbolen
+    local rl = NewLabel(m, "GameFontHighlightSmall", "Price rating (gold per rep, compared to all writs):")
+    rl:SetPoint("TOPLEFT", 10, -84)
+    m.rate = {}
+    for i, r in ipairs(RATING) do
+      local cb = NewCheck(m, RatingShort(r), true, function(on)
+        local f = Filter()
+        f.rate = f.rate or {}
+        f.rate[i] = on
+        WF:PriceFilterChanged()
+      end)
+      cb:SetPoint("TOPLEFT", 6 + ((i - 1) % 3) * 96, -98 - math.floor((i - 1) / 3) * 22)
+      m.rate[i] = cb
+    end
+
+    m.plan = NewCheck(m, "Show these writs on the map", false, function(on)
+      WritFinderDB.planMode = on
+      if frame and frame.planSwitch then frame.planSwitch:Update() end
+      WF:PriceFilterChanged()
+    end)
+    m.plan:SetPoint("TOPLEFT", 6, -146)
+
+    local reset = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
+    reset:SetSize(80, 20)
+    reset:SetPoint("BOTTOMRIGHT", -10, 8)
+    reset:SetText("Reset")
+    reset:SetScript("OnClick", function() WF:ClearPriceFilter() end)
+
+    function m:Sync()
+      local f = Filter()
+      self.eb:SetText(f.maxPrice and tostring(f.maxPrice / 10000) or "")
+      for i, cb in ipairs(self.rate) do cb:SetChecked(not (f.rate and f.rate[i] == false)) end
+      self.plan:SetChecked(WritFinderDB.planMode and true or false)
+    end
+    tinsert(UISpecialFrames, "WritFinderPriceMenu")
+    m:Hide()
+    PF.menu = m
   end
-  for i = #entries + 1, #zoneMenu.buttons do zoneMenu.buttons[i]:Hide() end
-  zoneMenu:SetSize(8 + 3 * 184, 16 + perCol * 18)
-  zoneMenu:ClearAllPoints()
-  zoneMenu:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
-  zoneMenu:Show()
+  if PF.menu:IsShown() then PF.menu:Hide() return end
+  if zoneMenu then zoneMenu:Hide() end
+  if WF.planZoneMenu then WF.planZoneMenu:Hide() end
+  PF.menu:ClearAllPoints()
+  PF.menu.fromWindow = anchor and true or false
+  if anchor then
+    PF.menu:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+  else
+    local x, y = GetCursorPosition()
+    local s = UIParent:GetEffectiveScale()
+    PF.menu:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x / s + 12, y / s - 12)
+  end
+  PF.menu:Sync()
+  PF.menu:Show()
 end
 
 ------------------------------------------------------------------------
@@ -2468,7 +2778,7 @@ local function ShowReceiptTooltip(row, r)
   if not ok then GameTooltip:SetText(r.name) end
   GameTooltip:AddLine(" ")
   GameTooltip:AddDoubleLine("With Forged Delivery Receipt:", "+" .. RECEIPT_REP .. " rep, no Favor", 1, 0.82, 0, 1, 1, 1)
-  GameTooltip:AddDoubleLine("Crate:", r.haveCrate and "|cff00ff00you have it|r" or (r.cratePrice and Money(r.cratePrice) or "|cffff6060not on AH|r"), 1, 0.82, 0, 1, 1, 1)
+  GameTooltip:AddDoubleLine("Crate:", r.haveCrate and WF.HaveText(r.id, 1) or (r.cratePrice and Money(r.cratePrice) or "|cffff6060not on AH|r"), 1, 0.82, 0, 1, 1, 1)
   if r.perRep then GameTooltip:AddDoubleLine("Gold per rep:", Money(r.perRep), 1, 0.82, 0, 1, 1, 1) end
   if r.tier then GameTooltip:AddDoubleLine("Min. level:", tostring(CRATE_TIER_LEVEL[r.tier]), 1, 0.82, 0, 1, 1, 1) end
   GameTooltip:Show()
@@ -2486,18 +2796,30 @@ local function ShowCrateTooltip(row)
   GameTooltip:AddDoubleLine("Plus silver:", Money(r.favor * 50), 1, 0.82, 0, 1, 1, 1)
   GameTooltip:AddDoubleLine("Min. level:", tostring(CRATE_TIER_LEVEL[r.tier]), 1, 0.82, 0, 1, 1, 1)
   GameTooltip:AddDoubleLine("Type:", (CRATE_KIND_DE[r.kind] or r.kind) .. (CRATE_CRAFTED[r.kind] and " (crafted)" or " (gathered)"), 1, 0.82, 0, 1, 1, 1)
-  if r.haveCrate then GameTooltip:AddLine("You already have the crate.", 0, 1, 0) end
+  if r.haveCrate then GameTooltip:AddLine("You already have the crate: " .. WF.HaveText(r.id, 1, "in your bags"), 0, 1, 0) end
   GameTooltip:AddLine(" ")
   GameTooltip:AddLine("Bundles (one is enough):", 1, 0.82, 0)
+  local partial
   for _, o in ipairs(r.opts) do
     local left = (o.isBest and "|cff00ff00> |r" or "   ") .. o.qty .. "x " .. ItemLabel(o.itemID)
-    if o.have and o.have > 0 then left = left .. " |cff999999(have " .. o.have .. ")|r" end
+    if o.have and o.have > 0 then left = left .. " " .. WF.HaveCount(o.itemID, math.min(o.have, o.qty)) end
     local right
     if o.broken then right = "|cffff6060bugged|r"
-    elseif o.cost == 0 then right = "|cff00ff00you have it|r"
+    elseif o.cost == 0 then right = WF.HaveText(o.itemID, o.qty)
+    elseif o.cost and o.have and o.have > 0 then
+      right = "|cffffd100" .. o.need .. "x|r " .. Money(o.cost)
+      partial = partial or o
     elseif o.cost then right = Money(o.cost)
     else right = "|cffff6060not on AH|r" end
     GameTooltip:AddDoubleLine(left, right, 1, 1, 1, 1, 1, 1)
+  end
+  if partial then
+    local unit = PriceByID(partial.itemID)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("|cffffd100Yellow amounts:|r only what you still need is counted, the rest is in your bags or bank.", 1, 1, 1, true)
+    if unit then
+      GameTooltip:AddDoubleLine("All " .. partial.qty .. "x on the AH would cost:", Money(unit * partial.qty), 1, 0.82, 0, 1, 1, 1)
+    end
   end
   GameTooltip:Show()
 end
@@ -2563,7 +2885,7 @@ local function FillCrateRow(row, r)
     c.tier:SetText(r.tier and (CRATE_TIER_COLOR[r.tier] .. CRATE_TIER_NAME[r.tier] .. "|r") or "|cffffd100any|r")
     c.crate:SetText((r.total and "|cffffffff" or "|cff999999") .. r.name .. "|r")
     c.favor:SetText("+" .. RECEIPT_REP)
-    if r.haveCrate then c.crateP:SetText("|cff00ff00you have it|r")
+    if r.haveCrate then c.crateP:SetText(WF.HaveText(r.id, 1))
     elseif r.cratePrice then c.crateP:SetText(Money(r.cratePrice))
     else c.crateP:SetText("|cffff6060not on AH|r") end
     c.bundle:SetText("|cff999999empty + Forged Delivery Receipt|r")
@@ -2576,13 +2898,19 @@ local function FillCrateRow(row, r)
   c.tier:SetText(CRATE_TIER_COLOR[r.tier] .. CRATE_TIER_NAME[r.tier] .. "|r")
   c.crate:SetText((grey and "|cff999999" or "|cffffffff") .. r.name .. "|r")
   c.favor:SetText(tostring(r.favor) .. ((r.tier == "AR") and "?" or ""))
-  if r.haveCrate then c.crateP:SetText("|cff00ff00you have it|r")
+  if r.haveCrate then c.crateP:SetText(WF.HaveText(r.id, 1))
   elseif r.cratePrice then c.crateP:SetText(Money(r.cratePrice))
   else c.crateP:SetText("|cffff6060not on AH|r") end
   local b = r.best
   if b then
-    c.bundle:SetText(b.qty .. "x " .. ItemLabel(b.itemID))
-    c.bundleP:SetText(b.cost == 0 and "|cff00ff00you have it|r" or Money(b.cost))
+    if b.cost and b.cost > 0 and b.have and b.have > 0 then
+      -- nur der Rest wird bezahlt: sichtbar machen, sonst wirkt das ganze Bundle so billig
+      c.bundle:SetText(b.qty .. "x " .. ItemLabel(b.itemID) .. " " .. WF.HaveCount(b.itemID, b.have))
+      c.bundleP:SetText("|cffffd100" .. b.need .. "x|r " .. Money(b.cost))
+    else
+      c.bundle:SetText(b.qty .. "x " .. ItemLabel(b.itemID))
+      c.bundleP:SetText(b.cost == 0 and WF.HaveText(b.itemID, b.qty) or Money(b.cost))
+    end
   else
     c.bundle:SetText("|cffff6060no bundle on AH|r")
     c.bundleP:SetText("|cff888888-|r")
@@ -2657,7 +2985,7 @@ function WF:SetTab(t)
     if nt then nt:SetVertexColor(t == "help" and 1 or 0.85, t == "help" and 0.82 or 0.85, t == "help" and 0 or 0.85) end
   end
   frame.sp:SetShown(t == "shop")
-  frame.colBtn:SetShown(t == "writs" or t == "crates")
+  frame.colBtn:SetShown(t == "writs" or t == "crates" or t == "shop")
   if frame.resetTimer then frame.resetTimer:SetShown(t == "writs" or t == "shop") end
   for key, btn in pairs(frame.tabs) do
     if key == t then
@@ -2671,6 +2999,50 @@ function WF:SetTab(t)
   if zoneMenu then zoneMenu:Hide() end
   WF:Refresh()
   WF:UpdatePins()
+end
+
+-- Filterleiste: in Writs, Crates und Shopping gleich gross und an derselben Stelle.
+-- Zwei Zeilen; links die Bezeichnung, ab x=52 die Schalter, ab x=524 die rechte Gruppe.
+WF.BAR_ROW = { -16, -41 }
+function WF.FilterBar(p)
+  local bar = WF.MakeCard(p, 0.6)
+  bar:SetPoint("TOPLEFT", 14, -4)
+  bar:SetPoint("TOPRIGHT", -14, -4)
+  bar:SetHeight(58)
+  local d = bar:CreateTexture(nil, "ARTWORK")
+  d:SetColorTexture(1, 1, 1, 0.06)
+  d:SetPoint("TOPLEFT", 8, -29)
+  d:SetPoint("TOPRIGHT", -8, -29)
+  d:SetHeight(1)
+  p.filterFrame = bar
+  return bar
+end
+
+function WF.BarName(bar, row, text)
+  local l = NewLabel(bar, "GameFontNormalSmall", text)
+  l:SetPoint("LEFT", bar, "TOPLEFT", 12, WF.BAR_ROW[row])
+  return l
+end
+
+-- Schalter nacheinander in einer Zeile (prev = vorheriger Schalter, sonst ab x)
+function WF.BarPlace(bar, row, cb, prev, x)
+  if prev then
+    cb:SetPoint("LEFT", prev.label, "RIGHT", 14, -1)
+  else
+    cb:SetPoint("LEFT", bar, "TOPLEFT", x or 52, WF.BAR_ROW[row])
+  end
+  return cb
+end
+
+function WF.BarTip(w, title, text)
+  w:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:SetText(title, 1, 1, 1)
+    local t = type(text) == "function" and text() or text
+    if t then GameTooltip:AddLine(t, nil, nil, nil, true) end
+    GameTooltip:Show()
+  end)
+  w:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
 function WF:CreateUI()
@@ -2689,6 +3061,7 @@ function WF:CreateUI()
   frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
   frame:SetScript("OnHide", function()
     if zoneMenu then zoneMenu:Hide() end
+    if PF.menu and PF.menu.fromWindow then PF.menu:Hide() end
     WF:UpdatePins()
   end)
   if UISpecialFrames then table.insert(UISpecialFrames, "WritFinderFrame") end
@@ -2838,59 +3211,14 @@ function WF:CreateUI()
   end)
   frame.colBtn = colBtn
 
-  -- Schiebeschalter "Writs on map" rechts in der Tab-Zeile
-  local sw = CreateFrame("Button", "WritFinderPlanSwitch", frame)
-  sw:SetSize(36, 18)
-  sw:SetPoint("TOPRIGHT", -18, -61)
-  sw.capL = sw:CreateTexture(nil, "BACKGROUND")
-  sw.capL:SetTexture(ICON_CIRCLE)
-  sw.capL:SetSize(18, 18)
-  sw.capL:SetPoint("LEFT")
-  sw.capR = sw:CreateTexture(nil, "BACKGROUND")
-  sw.capR:SetTexture(ICON_CIRCLE)
-  sw.capR:SetSize(18, 18)
-  sw.capR:SetPoint("RIGHT")
-  sw.mid = sw:CreateTexture(nil, "BACKGROUND")
-  sw.mid:SetPoint("TOPLEFT", 9, 0)
-  sw.mid:SetPoint("BOTTOMRIGHT", -9, 0)
-  sw.knob = sw:CreateTexture(nil, "ARTWORK")
-  sw.knob:SetTexture(ICON_CIRCLE)
-  sw.knob:SetSize(14, 14)
-  sw.knob:SetVertexColor(1, 1, 1, 1)
-  sw.label = NewLabel(frame, "GameFontNormalSmall", "Writs on map")
-  sw.label:SetPoint("RIGHT", sw, "LEFT", -6, 0)
-  function sw:Update()
-    local on = WritFinderDB.planMode and true or false
-    local r, g, b = 0.35, 0.35, 0.35
-    if on then r, g, b = 0.2, 0.75, 0.25 end
-    self.capL:SetVertexColor(r, g, b, 1)
-    self.capR:SetVertexColor(r, g, b, 1)
-    self.mid:SetColorTexture(r, g, b, 1)
-    self.knob:ClearAllPoints()
-    if on then self.knob:SetPoint("RIGHT", -2, 0) else self.knob:SetPoint("LEFT", 2, 0) end
-    self.label:SetTextColor(on and 1 or 0.7, on and 0.82 or 0.7, on and 0 or 0.7)
-  end
-  sw:SetScript("OnClick", function(self)
-    WritFinderDB.planMode = not WritFinderDB.planMode
-    self:Update()
-    WF:UpdatePins()
-    local OM = _G.OpenMapAPI
-    if OM and OM.RefreshMenuToggles then pcall(OM.RefreshMenuToggles) end
-  end)
-  sw:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
-    GameTooltip:SetText("All listed writs on the map", 1, 1, 1)
-    GameTooltip:Show()
-  end)
-  sw:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  sw:Update()
-  frame.planSwitch = sw
-
   local sep = frame:CreateTexture(nil, "ARTWORK")
   sep:SetColorTexture(1, 0.82, 0, 0.25)
   sep:SetPoint("TOPLEFT", 14, -86)
   sep:SetPoint("TOPRIGHT", -14, -86)
   sep:SetHeight(1)
+
+  local Bar, RowName, Place, Tip = WF.FilterBar, WF.BarName, WF.BarPlace, WF.BarTip
+  local ROW = WF.BAR_ROW
 
   ----------------------------------------------------------------------
   -- Tab Writs
@@ -2900,70 +3228,88 @@ function WF:CreateUI()
   wp:SetPoint("BOTTOMRIGHT", 0, 0)
   frame.wp = wp
 
-  local wpf = CreateFrame("Frame", nil, wp)
-  wpf:SetPoint("TOPLEFT", 0, 0)
-  wpf:SetPoint("TOPRIGHT", 0, 0)
-  wpf:SetHeight(52)
-  wp.filterFrame = wpf
-
-  local stufe = NewLabel(wpf, "GameFontNormal", "Tier:")
-  stufe:SetPoint("TOPLEFT", 16, -10)
-  local prev = stufe
+  local wpf = Bar(wp)
+  RowName(wpf, 1, "Tier")
+  local prev
   for _, t in ipairs({ "J", "E", "A" }) do
-    local cb = NewCheck(wpf, TIER_COLOR[t] .. TIER_NAME[t] .. "|r", f[t], function(on)
+    prev = Place(wpf, 1, NewCheck(wpf, TIER_COLOR[t] .. TIER_NAME[t] .. "|r", f[t], function(on)
       Filter()[t] = on
       WF:Refresh()
       WF:UpdatePins()
-    end)
-    cb:SetPoint("LEFT", prev, "RIGHT", (prev == stufe) and 6 or 4, (prev == stufe) and 0 or -1)
-    prev = cb.label
+    end), prev)
   end
 
-  local zoneBtn = CreateFrame("Button", nil, wpf, "UIPanelButtonTemplate")
-  zoneBtn:SetSize(220, 22)
-  zoneBtn:SetPoint("LEFT", prev, "RIGHT", 24, -1)
-  zoneBtn:SetScript("OnClick", function(self) WF:ToggleZoneMenu(self) end)
+  local priceBtn = CreateFrame("Button", nil, wpf, "UIPanelButtonTemplate")
+  priceBtn:SetSize(150, 22)
+  local pfs = priceBtn:GetFontString()
+  if pfs then
+    pfs:SetWidth(138)
+    if pfs.SetWordWrap then pfs:SetWordWrap(false) end
+  end
+  priceBtn:SetPoint("RIGHT", wpf, "TOPRIGHT", -8, ROW[1])
+  priceBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  priceBtn:SetScript("OnClick", function(self, button)
+    if button == "RightButton" then WF:ClearPriceFilter() else WF:TogglePriceMenu(self) end
+  end)
+  priceBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("Price filter", 1, 1, 1)
+    GameTooltip:AddLine("Now: " .. PF.Text(), 1, 0.82, 0)
+    GameTooltip:AddLine("Only writs up to a price, or only some price ratings. Works for the list and for the writs on the map. Right-click to clear.", nil, nil, nil, true)
+    GameTooltip:Show()
+  end)
+  priceBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  wp.priceBtn = priceBtn
+
+  local zoneBtn = WF.ZoneButton(wpf, 22, function() return Filter().zones end, function(self) WF:ToggleZoneMenu(self) end)
+  zoneBtn:SetPoint("RIGHT", priceBtn, "LEFT", -6, 0)
   wp.zoneBtn = zoneBtn
 
-  local missCb = NewCheck(wpf, "also without item on AH", f.showMissing, function(on)
+  RowName(wpf, 2, "Show")
+  local missCb = Place(wpf, 2, NewCheck(wpf, "also without item on AH", f.showMissing, function(on)
     Filter().showMissing = on
     WF:Refresh()
     WF:UpdatePins()
-  end)
-  missCb:SetPoint("TOPLEFT", 12, -30)
-
-  local hardCb
-  hardCb = NewCheck(wpf, "hide hard turn-ins", f.hideHard, function(on)
+  end))
+  local hardCb = Place(wpf, 2, NewCheck(wpf, "hide hard turn-ins", f.hideHard, function(on)
     Filter().hideHard = on
     WF:Refresh()
     WF:UpdatePins()
-  end)
-  hardCb:SetPoint("LEFT", missCb.label, "RIGHT", 20, -1)
+  end), missCb)
   wp.hardCb = hardCb
+  local craftCb = Place(wpf, 2, NewCheck(wpf, "|T" .. ICON_CRAFT .. ":14:14:0:0:64:64:5:59:5:59|t Use my crafting", WritFinderDB.useCrafting, function(on)
+    WritFinderDB.useCrafting = on
+    WF:Refresh()
+    WF:UpdatePins()
+  end), hardCb)
+  wp.craftCb = craftCb
+  Tip(craftCb, "Use my crafting", function()
+    return "Uses the crafting cost when it is cheaper than the AH. Recipes known: " .. (craftCb.profs or "open your profession window once") .. "."
+  end)
 
+  -- rechts: Karte
   local mapCb = NewCheck(wpf, "Selection on map", WritFinderDB.mapPins, function(on)
     WritFinderDB.mapPins = on
     WF:UpdatePins()
     local OM = _G.OpenMapAPI
     if OM and OM.RefreshMenuToggles then pcall(OM.RefreshMenuToggles) end
   end)
-  mapCb:SetPoint("LEFT", hardCb.label, "RIGHT", 20, -1)
+  Place(wpf, 2, mapCb, nil, 524)
+  Tip(mapCb, "Selection on map", "Shows WritFinder's icons on the map: the writ you picked, your shopping list and its route, and the arrow. Off hides all of them.")
   wp.mapCb = mapCb
-
-  local craftCb = NewCheck(wpf, "|T" .. ICON_CRAFT .. ":14:14:0:0:64:64:5:59:5:59|t Use my crafting", WritFinderDB.useCrafting, function(on)
-    WritFinderDB.useCrafting = on
-    WF:Refresh()
+  local sw = Place(wpf, 2, NewCheck(wpf, "Show all writs on map", WritFinderDB.planMode, function(on)
+    WritFinderDB.planMode = on
     WF:UpdatePins()
-  end)
-  craftCb:SetPoint("LEFT", mapCb.label, "RIGHT", 20, -1)
-  wp.craftCb = craftCb
-  craftCb.info = NewLabel(wpf, "GameFontDisableSmall", "")
-  craftCb.info:SetPoint("LEFT", craftCb.label, "RIGHT", 6, 0)
-
-
+    if PF.menu and PF.menu:IsShown() then PF.menu:Sync() end
+    local OM = _G.OpenMapAPI
+    if OM and OM.RefreshMenuToggles then pcall(OM.RefreshMenuToggles) end
+  end), mapCb)
+  function sw:Update() self:SetChecked(WritFinderDB.planMode and true or false) end
+  Tip(sw, "Show all writs on map", "Every writ in the current list gets a badge on the world map, also with this window closed.")
+  frame.planSwitch = sw
 
   local wh = MakeHeader(wp, COLS)
-  wh:SetPoint("TOPLEFT", 14, -58)
+  wh:SetPoint("TOPLEFT", 14, -68)
   wp.header = wh
   wp.list = MakeList(wp, "WritFinderScroll")
 
@@ -2975,55 +3321,42 @@ function WF:CreateUI()
   cp:SetPoint("BOTTOMRIGHT", 0, 0)
   frame.cp = cp
 
-  local cpf = CreateFrame("Frame", nil, cp)
-  cpf:SetPoint("TOPLEFT", 0, 0)
-  cpf:SetPoint("TOPRIGHT", 0, 0)
-  cpf:SetHeight(52)
-  cp.filterFrame = cpf
-
-  local cst = NewLabel(cpf, "GameFontNormal", "Tier:")
-  cst:SetPoint("TOPLEFT", 16, -10)
-  prev = cst
+  local cpf = Bar(cp)
+  RowName(cpf, 1, "Tier")
+  prev = nil
   for _, t in ipairs({ "AP", "JM", "EX", "AR" }) do
-    local cb = NewCheck(cpf, CRATE_TIER_COLOR[t] .. CRATE_TIER_NAME[t] .. "|r", cf[t], function(on)
+    prev = Place(cpf, 1, NewCheck(cpf, CRATE_TIER_COLOR[t] .. CRATE_TIER_NAME[t] .. "|r", cf[t], function(on)
       CFilter()[t] = on
       WF:Refresh()
-    end)
-    cb:SetPoint("LEFT", prev, "RIGHT", (prev == cst) and 6 or 4, (prev == cst) and 0 or -1)
-    prev = cb.label
+    end), prev)
   end
-
-  local gCb = NewCheck(cpf, "gathered", cf.gathered, function(on)
-    CFilter().gathered = on
-    WF:Refresh()
-  end)
-  gCb:SetPoint("TOPLEFT", 12, -30)
-  local crCb = NewCheck(cpf, "crafted", cf.crafted, function(on)
-    CFilter().crafted = on
-    WF:Refresh()
-  end)
-  crCb:SetPoint("LEFT", gCb.label, "RIGHT", 16, -1)
-  local lvCb = NewCheck(cpf, "only for my level", cf.myLevel, function(on)
-    CFilter().myLevel = on
-    WF:Refresh()
-  end)
-  lvCb:SetPoint("LEFT", crCb.label, "RIGHT", 16, -1)
-
   local rcCb = NewCheck(cpf, "|cffffd100sort by crate price only|r", cf.receipt, function(on)
     CFilter().receipt = on
     WF:Refresh()
   end)
-  rcCb:SetPoint("LEFT", lvCb.label, "RIGHT", 24, -1)
+  Place(cpf, 1, rcCb, nil, 524)
 
-  local cmCb = NewCheck(cpf, "also crates not on AH", cf.showMissing, function(on)
+  RowName(cpf, 2, "Show")
+  prev = Place(cpf, 2, NewCheck(cpf, "gathered", cf.gathered, function(on)
+    CFilter().gathered = on
+    WF:Refresh()
+  end))
+  prev = Place(cpf, 2, NewCheck(cpf, "crafted", cf.crafted, function(on)
+    CFilter().crafted = on
+    WF:Refresh()
+  end), prev)
+  prev = Place(cpf, 2, NewCheck(cpf, "only for my level", cf.myLevel, function(on)
+    CFilter().myLevel = on
+    WF:Refresh()
+  end), prev)
+  Place(cpf, 2, NewCheck(cpf, "also crates not on AH", cf.showMissing, function(on)
     CFilter().showMissing = on
     WF:Refresh()
-  end)
-  cmCb:SetPoint("LEFT", prev, "RIGHT", 24, -1)
+  end), prev)
 
   local ch = MakeHeader(cp, CCOLS)
   cp.header = ch
-  ch:SetPoint("TOPLEFT", 14, -58)
+  ch:SetPoint("TOPLEFT", 14, -68)
   cp.list = MakeList(cp, "WritFinderCrateScroll")
 
   ----------------------------------------------------------------------
@@ -3062,16 +3395,17 @@ function WF:ApplyFilterCollapse()
   if not frame then return end
   local collapsed = WritFinderDB.filtersCollapsed and true or false
   frame.colBtn:SetText(collapsed and "Show filters" or "Hide filters")
-  for _, p in ipairs({ frame.wp, frame.cp }) do
+  for _, p in ipairs({ frame.wp, frame.cp, frame.sp }) do
     p.filterFrame:SetShown(not collapsed)
-    local top = collapsed and -8 or -58
+    local top = collapsed and -4 or -68
     p.header:ClearAllPoints()
     p.header:SetPoint("TOPLEFT", 14, top)
     p.list.sf:ClearAllPoints()
     p.list.sf:SetPoint("TOPLEFT", 14, top - 20)
-    p.list.sf:SetPoint("BOTTOMRIGHT", -34, 40)
+    p.list.sf:SetPoint("BOTTOMRIGHT", -34, p.listBottom or 40)
   end
   if zoneMenu then zoneMenu:Hide() end
+  if WF.planZoneMenu then WF.planZoneMenu:Hide() end
 end
 
 function WF:SetStatus(msg)
@@ -3098,18 +3432,20 @@ end
 function WF:RefreshWrits()
   local f = Filter()
   local wp = frame.wp
-  wp.zoneBtn:SetText("Zone: " .. (f.zone or "All"))
+  wp.zoneBtn:SetText(WF.ZoneText(f.zones))
+  wp.priceBtn:SetText("Price: " .. PF.Text())
   wp.mapCb:SetChecked(WritFinderDB.mapPins and true or false)
   wp.hardCb:SetChecked(f.hideHard and true or false)
   wp.craftCb:SetChecked(WritFinderDB.useCrafting and true or false)
   local profs = WF:MyProfessions()
-  wp.craftCb.info:SetText(#profs > 0 and ("(" .. table.concat(profs, ", ") .. ")") or "(open your profession window once)")
+  wp.craftCb.profs = #profs > 0 and table.concat(profs, ", ") or nil
 
-  local rows, missing, hidden = WF:Compute(false)
+  local rows, missing, hidden, priceHidden = WF:Compute(false)
   local data = {}
   for _, r in ipairs(rows) do data[#data + 1] = r end
-  if f.showMissing then
-    for _, r in ipairs(missing) do data[#data + 1] = r end
+  for _, r in ipairs(missing) do
+    -- gerade ausverkauft: ausgegraut stehen lassen, statt still zu verschwinden
+    if f.showMissing or WF.JustGone(IDByName(r.target)) then data[#data + 1] = r end
   end
   local list = wp.list
   FillList(list, data, CreateRow, FillRow)
@@ -3130,6 +3466,7 @@ function WF:RefreshWrits()
   local extra = {}
   if #missing > 0 and not f.showMissing then extra[#extra + 1] = "+" .. #missing .. " without item on AH" end
   if hidden > 0 then extra[#extra + 1] = hidden .. " hard ones hidden" end
+  if priceHidden and priceHidden > 0 then extra[#extra + 1] = priceHidden .. " outside the price filter" end
   local doneN = 0
   for _, r in ipairs(rows) do if r.done then doneN = doneN + 1 end end
   if doneN > 0 then extra[#extra + 1] = doneN .. " done today" end
@@ -3266,10 +3603,13 @@ function WF:CheapestPerRep()
   end
   -- Writs: alle Stufen und Zonen
   local f = Filter()
-  local saved = { J = f.J, E = f.E, A = f.A, zone = f.zone }
-  f.J, f.E, f.A, f.zone = true, true, true, nil
+  local saved = { J = f.J, E = f.E, A = f.A, zones = f.zones }
+  f.J, f.E, f.A, f.zones = true, true, true, {}
+  local was = PF.off
+  PF.off = true
   local ok, rows = pcall(WF.Compute, WF, true)
-  f.J, f.E, f.A, f.zone = saved.J, saved.E, saved.A, saved.zone
+  PF.off = was
+  f.J, f.E, f.A, f.zones = saved.J, saved.E, saved.A, saved.zones
   -- Jeder Writ zaehlt nur einmal am Tag: Liste der einzelnen Angebote, guenstigste zuerst
   local offers = { J = {}, E = {}, A = {}, all = {} }
   if ok and rows then
@@ -3293,24 +3633,26 @@ local HELP_TEXT = table.concat({
   "Open the auction house and click 'Scan AH'. One scan gives prices for writs and crates. Blizzard only allows a full scan every 15 minutes.",
   "Prices are saved, so the lists also work away from the auction house. Without a scan, Auctionator prices are used if available.",
   "A full scan is a snapshot: listings bought since then still show up, so cheap outliers can be gone. Every AH search updates the prices of what it finds (WritFinder's AH icons, Auctionator's shopping list, or the normal AH search), and an item that is sold out drops off. On the Shopping tab, 'Show in AH' searches everything left on your list at once, so you can buy it right there, and updates those prices. Prices older than 30 minutes give way to today's Auctionator price, and the row tooltip shows how old each price is.",
-  "'Hide filters' folds the filter rows away; the filters stay active. The gear button at the top right opens these settings and this help; click it again to go back.",
+  "Writs, Crates and Shopping have their filters and options in the same bar at the top. 'Hide filters' folds it away; the filters stay active. The gear button at the top right opens these settings and this help; click it again to go back.",
   "Minimap button: left-click opens or closes the window, right-click opens the shopping list. Drag it around the minimap to move it.",
   "Commands: /writs (window), /writs scan, /writs map (map icons on/off), /writs minimap (show/hide the minimap button), /writs reset (clear prices).",
   " ",
   "|cffffd100Writs tab|r",
   "Lists Craftsman's Writs sorted by gold per reputation: writ price plus the price of the requested item.",
   "Journeyman writs give 75 rep, Expert 125, Artisan 200. Each order only counts once per day.",
-  "Anything you already have (writ or item) counts as 0 gold. 'also without item on AH' shows writs whose item you would have to craft.",
+  "Anything you already have (writ or item) counts as 0 gold. Green 'you have it' means it is in your bags; blue 'in bank' or 'in mail' (bought on the AH, not picked up yet) means you have to fetch it first. 'also without item on AH' shows writs whose item you would have to craft.",
   "The clock at the top of the Writs and Shopping tabs counts down to the daily reset. After it, writs you turned in today give rep again and the list updates by itself.",
   "'Use my crafting': open your profession window once so WritFinder learns your recipes (per character). Then it compares the AH price of each requested item with the cost of crafting it and uses whichever is cheaper. Crafted items show your profession icon in the item column; the row tooltip lists the materials. Materials in your bags count as free, materials you can craft yourself (for example bars from ore) are priced by their cheapest way, and vendor materials use the price WritFinder or Auctionator saw at a vendor. Items you can craft but nobody sells on the AH now appear in the list too.",
-  "Each row has three icons on the right: the map icon shows the turn-in on the world map and minimap (click again to hide it), the writ icon searches the writ on the AH, and the item icon searches the requested item on the AH. The AH icons only work while the auction house is open; otherwise they are grey.",
+  "Each row has three icons on the right: the map icon shows the turn-in on the world map and minimap (click again to hide it), the writ icon searches the writ on the AH, and the item icon searches the requested item on the AH. The AH icons only work while the auction house is open; otherwise they are grey. The writ icon also stays grey while the item is not on the AH and not in your bags, so you don't buy a writ without its item.",
   "Only the selected writ is shown on the map, and only while this window is open. The map badge shows the writ's icon in a blue ring (red for hard turn-ins).",
   "A green check on the right means you turned that writ in today: it gives no rep until the daily reset, so it is dimmed and moved to the end. This is detected automatically; Ctrl-click a row to set or clear the check by hand.",
   "Right-click a row: marks the turn-in as hard (on the map: right-click menu). 'hide hard turn-ins' removes them from the list. Hard turn-ins get a red circle on the map.",
+  "'Price' opens the price filter: a maximum per writ (writ plus item, e.g. 5g) and/or only some price ratings (Great to High, the same scale as on the map). It works for the list and for 'Show all writs on map'; your shopping list is never filtered. With OpenMap the filter also has its own button on the map: click it to open the filter there, right-click to clear it.",
+  "'Zones' picks where you want to turn in: one or more zones, or with one click all of Eastern Kingdoms or Kalimdor. The number next to each zone is how many writs it has. It works for the list and for 'Show all writs on map'.",
   "Turn-in locations: saved by you (whenever you talk to a writ customer), from Questie, approximate, or zone only (guide). The tooltip shows which.",
   " ",
   "|cffffd100Shopping tab (plan a route)|r",
-  "Plan with the world map open (no auction house needed): turn on the 'Writs on map' switch at the top right to see every listed writ on the map. It stays on until you turn it off, even with this window closed.",
+  "Plan with the world map open (no auction house needed): tick 'Show all writs on map' (Writs tab, filter bar) to see every listed writ on the map. It stays on until you turn it off, even with this window closed.",
   "Button on the map: open the OpenMap menu, tab 'On the map', section 'WritFinder', and click the star next to 'Writs'. The button then sits on the map's edge next to OpenMap's other buttons: left-click turns the writs on the map on or off, right-click opens WritFinder.",
   "Badge colours: blue ring = normal, red ring = hard turn-in. The ring fills green clockwise from the top as writs there are turned in today (one of three = a third), fully green when all are done. Hovering a badge shows the total price (writ plus item) and a price rating with five bars: where that writ ranks by gold per rep among all writs on the AH right now (great, good, fair, increased, high price). The rating uses market prices: a writ or item you already carry does not make it look cheaper.",
   "Adding a writ to the shopping list from the map opens the shopping list.",
@@ -3318,15 +3660,17 @@ local HELP_TEXT = table.concat({
   "Add writs to your shopping list with the bag icon in a row, or with the badges on the map. Writs on the list get a gold background.",
   "To add several writs at once, press the mouse button on a bag icon, hold it and drag over the other bag icons. The first row decides: if it was not on the list, every row you drag over is added; if it was, they are all removed.",
   "The Shopping tab lists them in route order with what is still to buy. At the auction house, use the writ and item icons there to search.",
-  "Anything an AH search from WritFinder does not find counts as sold out. If a writ on your list loses its item (or the writ itself is gone), a short popup tells you, and after OK that writ is taken off the shopping list and the route. 'Show in AH' then searches the rest again, so the other half doesn't show up in the AH list.",
+  "Anything an AH search from WritFinder does not find is checked once more directly with the auction house; if it really is gone, it counts as sold out. In the Writs tab such a combo stays in the list for a while, greyed out with a red 'sold out', instead of just disappearing. If a writ on your list loses its item (or the writ itself is gone), a short popup tells you, and after OK that writ is taken off the shopping list and the route. 'Show in AH' then searches the rest again, so the other half doesn't show up in the AH list.",
   "On the map, listed writs show a bag on their badge until you have both the writ and the item, then a green check. A yellow line links them in a short route starting near you, with numbers for the order.",
   "'Buy list' (auction house open) checks every writ and item on your list and shows them in a popup: writ on the left, item on the right, with the total. Combos where one half is sold out are skipped and taken off the list. After 'Buy', every purchase needs one click (Blizzard does not allow more), commodities two: buy, then confirm. The item is bought before its writ, so you never end up with a writ whose item is gone. If a price went up, you are asked first. You can bind a key to 'Buy next' under Key Bindings > AddOns > WritFinder. Bought things go to your mailbox and count as 'have' right away.",
-  "The route and its badges stay on the map even when this window is closed ('Route on map'). Turned-in writs leave the list automatically.",
+  "The route and its badges stay on the map even when this window is closed ('Route on map'). 'Show route' turns the route on and opens the world map. Turned-in writs leave the list automatically.",
+  "With 'Flight paths' and 'Boats, zeppelins, tram' (top of the Shopping tab) the route is ordered by travel time instead of distance: it flies between the flight paths this character has learned and takes boats, zeppelins and the Deeprun Tram where that is faster. On the map, yellow is walking or riding, blue is a flight and dashed is a boat, zeppelin or tram. Flight masters and docks on the route have their own icons; hover one to see what to do there. In the list, a flight or ship icon before the zone means you fly or sail there; the row's tooltip says how and about how long it takes. Times are estimates: walking and riding use straight lines, so mountains and detours are not counted. WritFinder learns your flight paths when you open a flight master's map.",
+  "The arrow (Shopping tab, or /writs arrow) points to the next place on your route and says what to do there: walk to a flight master and fly on, take a boat or zeppelin, or turn in. Green means straight ahead, red means behind you. On the world map a line leads from you to the first stop. Drag the arrow to move it, right-click it to hide it.",
   " ",
   "|cffffd100Crates tab|r",
   "Turning in: if you talk to the crate quartermaster (Dokimi for the Horde) with two or more sealed crates in your bags, WritFinder asks whether to turn them all in. Say yes and it accepts and completes the crate quests one after another, then posts a short summary in the chat: crates turned in, Merchant's Favor, reputation, money and items. Hold off by answering no; you can switch the question off in the settings.",
   "Lists Waylaid Crates sorted by gold per Merchant's Favor: crate price plus the cheapest bundle that fills it.",
-  "You only need one bundle. What you have in your bags or bank is already subtracted. The bugged 40 Linen Cloth bundle is skipped.",
+  "You only need one bundle. What you have in your bags or bank is already subtracted: the bundle price then starts with the amount you still have to buy in yellow (e.g. '8x 5g 20s' for a 20x bundle), and the tooltip shows what the whole bundle would cost on the AH. The bugged 40 Linen Cloth bundle is skipped.",
   "Favor: gathered goods 5 / 10 / 15 / 20, crafted goods 10 / 20 / 30 / 40 (Apprentice to Artisan). A '?' means the Artisan value is expected, not confirmed.",
   "Filled crates give Favor and a little silver, but no reputation. Your very first crate gives a one-time Shipping Label quest: +50 Favor, +2000 rep.",
   "'also crates not on AH' shows what filling a crate would cost, for example one you looted yourself.",
@@ -3335,13 +3679,14 @@ local HELP_TEXT = table.concat({
   "Turn-in: Dokimi near The Crossroads (Horde) or Marcy Baker in Three Corners (Alliance).",
   " ",
   "|cffffd100Rep tab|r",
-  "Reads your reputation with your supply faction and shows how many receipts or writs you need for the next two tiers.",
+  "Reads your reputation with your supply faction. Click 'Turn-ins needed' to open the table with how many receipts or writs you need for the next two tiers; closed, the bar shows the cheapest mix for the next tier.",
   "Each writ order only counts once per day, so the writ rows add up the cheapest different writs of that tier on the AH. If there aren't enough today, it says how many are available ('only 5 today') and what those cost.",
   "Receipt estimates use the cheapest crate price for every receipt.",
   "'Cheapest mix today' first takes every writ that is cheaper per rep than a receipt (each once), then fills the rest with receipts. Art. = Artisan, Exp. = Expert, Jour. = Journeyman, rcpt. = receipts.",
   "Forged Delivery Receipts also show their Favor cost (15 Merchant's Favor each). Your current Favor and how many receipts it buys are shown next to 'Clear'.",
   "If your reputation can't be read, type the missing rep into 'Missing rep (manual)'.",
   "Tier limits used: Friendly 6000, Honored 12000, Revered 21000 (as in Classic).",
+  "The 'Shopping List Generator' (Rep tab) builds a shopping list for you: click a goal (next tier, the one after, or type your own amount of rep), which tiers, where you want to turn in (one or more zones, or with one click all of Eastern Kingdoms or Kalimdor) and, if you like, a maximum price per writ. It takes the cheapest writs per rep that fit, each once, and shows the number of writs, the rep, the total cost and the gold per rep before you click 'Create shopping list'. That replaces your shopping list, or adds to it with 'add to current list'; writs already on the list then count towards the goal. Receipts are not part of it, since they can't go on the shopping list.",
   " ",
   "|cffffd100Customization|r",
   "The sliders above change the size of the map and minimap icons, the window size, and how thick and visible the route line is. Each goes from 0 to 10 and snaps to whole steps; 5 is the default (route opacity: 9). Mouse wheel works too. 'Reset look' puts everything back.",
@@ -3465,27 +3810,42 @@ function WF:CreateHelpPanel(hp)
   hp.text = fs
 end
 
-function WF:CreateRepPanel(rp)
-  rp.title = NewLabel(rp, "GameFontNormalLarge")
-  rp.title:SetPoint("TOPLEFT", 20, -14)
-
-  rp.standing = NewLabel(rp, "GameFontHighlight")
-  rp.standing:SetPoint("TOPLEFT", 20, -40)
-
-  -- Rahmen wie bei den Rufbalken im Spiel: dunkler Hintergrund, abgerundeter Rand
-  local holder = CreateFrame("Frame", nil, rp, BackdropTemplateMixin and "BackdropTemplate" or nil)
-  holder:SetSize(528, 26)
-  holder:SetPoint("TOPLEFT", 16, -58)
-  if holder.SetBackdrop then
-    holder:SetBackdrop({
+-- Karte: dunkler Rahmen im Tooltip-Stil (wie die Rufbalken im Spiel)
+function WF.MakeCard(parent, alpha)
+  local c = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  if c.SetBackdrop then
+    c:SetBackdrop({
       bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
       edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
       tile = true, tileSize = 16, edgeSize = 14,
       insets = { left = 3, right = 3, top = 3, bottom = 3 },
     })
-    holder:SetBackdropColor(0.06, 0.06, 0.06, 0.95)
-    holder:SetBackdropBorderColor(0.75, 0.75, 0.75, 1)
+    c:SetBackdropColor(0.06, 0.06, 0.06, alpha or 0.85)
+    c:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
   end
+  return c
+end
+
+function WF:CreateRepPanel(rp)
+  ----------------------------------------------------------------------
+  -- Kopf: Fraktion, Stand, Balken, manuelle Eingabe
+  ----------------------------------------------------------------------
+  local head = WF.MakeCard(rp)
+  head:SetPoint("TOPLEFT", 14, -6)
+  head:SetPoint("TOPRIGHT", -14, -6)
+  head:SetHeight(84)
+  rp.headCard = head
+
+  rp.title = NewLabel(head, "GameFontNormalLarge")
+  rp.title:SetPoint("TOPLEFT", 14, -12)
+  rp.standing = NewLabel(head, "GameFontHighlight")
+  rp.standing:SetPoint("LEFT", rp.title, "RIGHT", 14, 0)
+
+  local holder = WF.MakeCard(head, 0.95)
+  holder:SetHeight(24)
+  holder:SetPoint("TOPLEFT", 10, -32)
+  holder:SetPoint("TOPRIGHT", -126, -32)
+  holder:SetBackdropBorderColor(0.75, 0.75, 0.75, 1)
   local bar = CreateFrame("StatusBar", nil, holder)
   bar:SetPoint("TOPLEFT", 4, -4)
   bar:SetPoint("BOTTOMRIGHT", -4, 4)
@@ -3494,47 +3854,79 @@ function WF:CreateRepPanel(rp)
   bar:SetValue(0)
   local bbg = bar:CreateTexture(nil, "BACKGROUND")
   bbg:SetAllPoints()
-  bbg:SetColorTexture(0.15, 0.15, 0.15, 1)   -- der leere Teil ist sichtbar
+  bbg:SetColorTexture(0.15, 0.15, 0.15, 1)
   bar.text = NewLabel(bar, "GameFontHighlightSmall")
   bar.text:SetPoint("CENTER")
   if bar.text.SetShadowOffset then bar.text:SetShadowOffset(1, -1) end
   rp.bar = bar
 
-  local calc = CreateFrame("Button", nil, rp, "UIPanelButtonTemplate")
-  calc:SetSize(140, 24)
-  calc:SetPoint("LEFT", holder, "RIGHT", 12, 0)
+  local calc = CreateFrame("Button", nil, head, "UIPanelButtonTemplate")
+  calc:SetSize(104, 22)
+  calc:SetPoint("LEFT", holder, "RIGHT", 8, 0)
   calc:SetText("Calculate")
   calc:SetScript("OnClick", function() WF:RefreshRep(true) end)
 
-  local ml = NewLabel(rp, "GameFontNormalSmall", "Missing rep (manual):")
-  ml:SetPoint("TOPLEFT", 20, -96)
-  local eb = CreateFrame("EditBox", nil, rp, "InputBoxTemplate")
-  eb:SetSize(80, 20)
-  eb:SetPoint("LEFT", ml, "RIGHT", 12, 0)
+  local ml = NewLabel(head, "GameFontNormalSmall", "Missing rep (manual):")
+  ml:SetPoint("TOPLEFT", 14, -64)
+  local eb = CreateFrame("EditBox", nil, head, "InputBoxTemplate")
+  eb:SetSize(70, 18)
+  eb:SetPoint("LEFT", ml, "RIGHT", 10, 0)
   eb:SetAutoFocus(false)
   if eb.SetNumeric then eb:SetNumeric(true) end
   eb:SetScript("OnEnterPressed", function(self) self:ClearFocus(); WF:RefreshRep(true) end)
   eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   rp.manual = eb
-  local clr = CreateFrame("Button", nil, rp, "UIPanelButtonTemplate")
-  clr:SetSize(60, 20)
-  clr:SetPoint("LEFT", eb, "RIGHT", 8, 0)
+  local clr = CreateFrame("Button", nil, head, "UIPanelButtonTemplate")
+  clr:SetSize(56, 18)
+  clr:SetPoint("LEFT", eb, "RIGHT", 6, 0)
   clr:SetText("Clear")
   clr:SetScript("OnClick", function() eb:SetText(""); WF:RefreshRep(true) end)
 
-  rp.favor = NewLabel(rp, "GameFontHighlightSmall")
-  rp.favor:SetPoint("LEFT", clr, "RIGHT", 24, 0)
+  rp.favor = NewLabel(head, "GameFontHighlightSmall")
+  rp.favor:SetPoint("LEFT", clr, "RIGHT", 20, 0)
 
-  -- Tabelle
-  local header = CreateFrame("Frame", nil, rp)
-  header:SetSize(LIST_W, 20)
-  header:SetPoint("TOPLEFT", 14, -128)
-  SetFlatBg(header, 1, 0.82, 0, 0.12)
+  ----------------------------------------------------------------------
+  -- "Turn-ins needed": zuklappbar (Standard: zu), zu sieht man die guenstigste Mischung
+  ----------------------------------------------------------------------
+  local sum = CreateFrame("Button", nil, rp)
+  sum:SetHeight(24)
+  sum:SetPoint("TOPLEFT", head, "BOTTOMLEFT", 0, -6)
+  sum:SetPoint("TOPRIGHT", head, "BOTTOMRIGHT", 0, -6)
+  SetFlatBg(sum, 1, 0.82, 0, 0.10)
+  local shl = sum:CreateTexture(nil, "HIGHLIGHT")
+  shl:SetAllPoints()
+  shl:SetColorTexture(1, 0.82, 0, 0.08)
+  sum.icon = sum:CreateTexture(nil, "ARTWORK")
+  sum.icon:SetSize(14, 14)
+  sum.icon:SetPoint("LEFT", 8, 0)
+  sum.title = NewLabel(sum, "GameFontNormal", "Turn-ins needed")
+  sum.title:SetPoint("LEFT", sum.icon, "RIGHT", 6, 0)
+  sum.info = NewLabel(sum, "GameFontHighlightSmall")
+  sum.info:SetPoint("RIGHT", -10, 0)
+  sum.info:SetPoint("LEFT", sum.title, "RIGHT", 16, 0)
+  sum.info:SetJustifyH("RIGHT")
+  if sum.info.SetWordWrap then sum.info:SetWordWrap(false) end
+  sum:SetScript("OnClick", function()
+    WritFinderDB.repTableOpen = not WritFinderDB.repTableOpen or nil
+    WF:LayoutRep()
+  end)
+  rp.sum = sum
+
+  local tbl = CreateFrame("Frame", nil, rp)
+  tbl:SetPoint("TOPLEFT", sum, "BOTTOMLEFT", 0, -2)
+  tbl:SetPoint("TOPRIGHT", sum, "BOTTOMRIGHT", 0, -2)
+  tbl:SetHeight(20 + (#REP_METHODS + 1) * 20)
+  rp.tbl = tbl
+  local header = CreateFrame("Frame", nil, tbl)
+  header:SetHeight(20)
+  header:SetPoint("TOPLEFT")
+  header:SetPoint("TOPRIGHT")
+  SetFlatBg(header, 1, 1, 1, 0.06)
   rp.cols = {
-    { x = 6,   w = 240 },
-    { x = 250, w = 64 },
-    { x = 318, w = 244 },
-    { x = 566, w = 244 },
+    { x = 8,   w = 240 },
+    { x = 252, w = 64 },
+    { x = 320, w = 250 },
+    { x = 574, w = 250 },
   }
   rp.head = {}
   for i, c in ipairs(rp.cols) do
@@ -3546,16 +3938,16 @@ function WF:CreateRepPanel(rp)
   end
   rp.head[1]:SetText("Method")
   rp.head[2]:SetText("Rep each")
-
   rp.lines = {}
   for i = 1, #REP_METHODS + 1 do
-    local row = CreateFrame("Frame", nil, rp)
-    row:SetSize(LIST_W, 24)
-    row:SetPoint("TOPLEFT", 14, -148 - (i - 1) * 24)
-    SetFlatBg(row, 1, 1, 1, (i % 2 == 0) and 0.05 or 0)
+    local row = CreateFrame("Frame", nil, tbl)
+    row:SetHeight(20)
+    row:SetPoint("TOPLEFT", 0, -20 - (i - 1) * 20)
+    row:SetPoint("TOPRIGHT", 0, -20 - (i - 1) * 20)
+    SetFlatBg(row, 1, 1, 1, (i % 2 == 0) and 0.04 or 0)
     row.cells = {}
     for j, c in ipairs(rp.cols) do
-      local fs = NewLabel(row, "GameFontHighlight")
+      local fs = NewLabel(row, "GameFontHighlightSmall")
       fs:SetPoint("LEFT", c.x, 0)
       fs:SetWidth(c.w)
       fs:SetJustifyH("LEFT")
@@ -3565,6 +3957,691 @@ function WF:CreateRepPanel(rp)
     rp.lines[i] = row
   end
 
+  WF:CreatePlanBox(rp)
+  WF:LayoutRep(rp)
+end
+
+-- Tabelle auf/zu; der Generator nimmt den Rest
+function WF:LayoutRep(rp)
+  rp = rp or (frame and frame.rp)
+  if not (rp and rp.sum) then return end
+  local open = WritFinderDB.repTableOpen and true or false
+  rp.tbl:SetShown(open)
+  rp.sum.icon:SetTexture(open and "Interface\\Buttons\\UI-MinusButton-Up" or "Interface\\Buttons\\UI-PlusButton-Up")
+  rp.sum.info:SetShown(not open)
+  if rp.plan then
+    rp.plan:ClearAllPoints()
+    rp.plan:SetPoint("TOPLEFT", open and rp.tbl or rp.sum, "BOTTOMLEFT", 0, -8)
+    rp.plan:SetPoint("BOTTOMRIGHT", rp, "BOTTOMRIGHT", -14, 10)
+  end
+end
+
+------------------------------------------------------------------------
+-- Rep-Ziel: Einkaufsliste automatisch erstellen
+------------------------------------------------------------------------
+function WF:PlanSettings()
+  local p = WritFinderDB.plan
+  if not p then
+    p = { goal = "next", custom = 1000, J = true, E = true, A = true, zones = {}, hideHard = true }
+    WritFinderDB.plan = p
+  end
+  p.zones = p.zones or {}
+  return p
+end
+
+-- Writs, die zu den Bedingungen passen, guenstigste pro Rep zuerst (ignoreZones fuer die Zonen-Zaehlung)
+function WF:PlanCandidates(ignoreZones)
+  local p = WF:PlanSettings()
+  local f = Filter()
+  local saved = { f.J, f.E, f.A, f.zones, f.hideHard }
+  f.J, f.E, f.A, f.zones, f.hideHard = true, true, true, {}, false
+  local was = PF.off
+  PF.off = true
+  local ok, rows = pcall(WF.Compute, WF, true)
+  PF.off = was
+  f.J, f.E, f.A, f.zones, f.hideHard = saved[1], saved[2], saved[3], saved[4], saved[5]
+  local list = {}
+  if not ok or not rows then return list end
+  local anyZone = next(p.zones) == nil
+  for _, r in ipairs(rows) do
+    if not r.done and p[r.tier] and r.total
+      and (ignoreZones or anyZone or p.zones[r.zone or UNKNOWN_ZONE])
+      and not (p.hideHard and r.hard)
+      and not (p.maxPrice and r.total > p.maxPrice)
+      and not (p.keep and WF:InShop(r.id)) then
+      list[#list + 1] = r
+    end
+  end
+  table.sort(list, function(a, b) return a.perRep < b.perRep end)
+  return list
+end
+
+-- Auswahl fuer "need" Rep: nach Gold pro Rep, zum Schluss der billigste Writ, der den Rest abdeckt
+function WF:PlanBuild(need)
+  local p = WF:PlanSettings()
+  local res = { picks = {}, rep = 0, cost = 0, kept = 0 }
+  if p.keep then
+    for id in pairs(WritFinderDB.shop) do
+      local t = TierOf(id)
+      if t and not IsDoneToday(id) then
+        res.rep = res.rep + REP[t]
+        res.kept = res.kept + 1
+        res.cost = res.cost + (WF:WritTotal(id) or 0)
+      end
+    end
+  end
+  local cands = WF:PlanCandidates()
+  local left = need - res.rep
+  if left > 0 then
+    -- Billigste Auswahl, die mindestens "left" Rep bringt (Rep-Werte sind Vielfache von 25)
+    local C = math.ceil(left / 25)
+    local dp, from = { [0] = 0 }, {}
+    for i, c in ipairs(cands) do
+      local w, cost, f = REP[c.tier] / 25, c.total, {}
+      for s = C, 0, -1 do
+        if dp[s] then
+          local ns = math.min(C, s + w)
+          local v = dp[s] + cost
+          if not dp[ns] or v < dp[ns] then dp[ns] = v; f[ns] = s end
+        end
+      end
+      from[i] = f
+    end
+    local picks = {}
+    if dp[C] then
+      local s = C
+      for i = #cands, 1, -1 do
+        local prev = from[i][s]
+        if prev then picks[#picks + 1] = cands[i]; s = prev end
+      end
+    else
+      picks = cands   -- reicht nicht: alles, was passt
+    end
+    for _, c in ipairs(picks) do
+      res.picks[#res.picks + 1] = c
+      res.rep = res.rep + REP[c.tier]
+      res.cost = res.cost + c.total
+    end
+  end
+  res.short = math.max(0, need - res.rep)
+  return res
+end
+
+-- Benoetigte Rep fuers gewaehlte Ziel und ein Text dazu
+function WF:PlanNeed()
+  local p, rp = WF:PlanSettings(), frame and frame.rp
+  if p.goal == "custom" then return p.custom or 0, (p.custom or 0) .. " rep" end
+  if not rp then return nil end
+  if p.goal == "after" then return rp.remAfter, rp.afterName and ("to " .. rp.afterName) or "tier after" end
+  return rp.remNext, rp.nextName and ("to " .. rp.nextName) or "next tier"
+end
+
+function WF:CreatePlanBox(rp)
+  local pb = WF.MakeCard(rp, 0.8)
+  rp.plan = pb
+  local p = WF:PlanSettings()
+  local function Changed() WF:RefreshPlan() end
+  local function RowLabel(text, y)
+    local l = NewLabel(pb, "GameFontNormalSmall", text)
+    l:SetPoint("TOPLEFT", 16, y)
+    return l
+  end
+
+  -- Titelzeile
+  local icon = pb:CreateTexture(nil, "ARTWORK")
+  icon:SetSize(20, 20)
+  icon:SetPoint("TOPLEFT", 12, -9)
+  icon:SetTexture(ICON_SCROLL)
+  icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  local title = NewLabel(pb, "GameFontNormalLarge", "Shopping List Generator")
+  title:SetPoint("LEFT", icon, "RIGHT", 8, 0)
+  local hint = NewLabel(pb, "GameFontDisableSmall", "Picks the cheapest writs per rep that fit, each once a day.")
+  hint:SetPoint("TOPRIGHT", -14, -14)
+  local line = pb:CreateTexture(nil, "ARTWORK")
+  line:SetColorTexture(1, 0.82, 0, 0.25)
+  line:SetPoint("TOPLEFT", 10, -34)
+  line:SetPoint("TOPRIGHT", -10, -34)
+  line:SetHeight(1)
+
+  -- Ziel: drei Kacheln, die gewaehlte gold umrandet
+  RowLabel("Goal", -52)
+  pb.goals = {}
+  for i, key in ipairs({ "next", "after", "custom" }) do
+    local b = CreateFrame("Button", nil, pb, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    if b.SetBackdrop then
+      b:SetBackdrop({
+        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = 12,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+      })
+    end
+    b:SetSize(196, 36)
+    b:SetPoint("TOPLEFT", 76 + (i - 1) * 204, -42)
+    local hl = b:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetPoint("TOPLEFT", 3, -3)
+    hl:SetPoint("BOTTOMRIGHT", -3, 3)
+    hl:SetColorTexture(1, 0.82, 0, 0.08)
+    b.title = NewLabel(b, "GameFontNormal")
+    b.title:SetPoint("TOPLEFT", 10, -5)
+    b.sub = NewLabel(b, "GameFontHighlightSmall")
+    b.sub:SetPoint("TOPLEFT", 10, -20)
+    b.key = key
+    b:SetScript("OnClick", function()
+      WF:PlanSettings().goal = key
+      Changed()
+    end)
+    pb.goals[i] = b
+  end
+  -- eigener Wert: Eingabe in der dritten Kachel
+  local ceb = CreateFrame("EditBox", nil, pb.goals[3], "InputBoxTemplate")
+  ceb:SetSize(54, 18)
+  ceb:SetPoint("RIGHT", -34, 0)
+  ceb:SetAutoFocus(false)
+  ceb:SetMaxLetters(6)
+  if ceb.SetNumeric then ceb:SetNumeric(true) end
+  ceb:SetText(tostring(p.custom or 1000))
+  local function SetCustom(self)
+    local n = tonumber(self:GetText() or "")
+    local s = WF:PlanSettings()
+    if n and n > 0 then s.custom = n; s.goal = "custom" end
+    self:ClearFocus()
+    Changed()
+  end
+  ceb:SetScript("OnEnterPressed", SetCustom)
+  ceb:SetScript("OnEditFocusGained", function() WF:PlanSettings().goal = "custom"; Changed() end)
+  ceb:SetScript("OnEditFocusLost", function(self) local n = tonumber(self:GetText() or "") if n and n > 0 then WF:PlanSettings().custom = n end Changed() end)
+  ceb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  local repL = NewLabel(pb.goals[3], "GameFontHighlightSmall", "rep")
+  repL:SetPoint("LEFT", ceb, "RIGHT", 4, 0)
+  pb.custom = ceb
+
+  -- Welche Writs
+  RowLabel("Writs", -94)
+  local prev
+  for _, t in ipairs({ "J", "E", "A" }) do
+    local cb = NewCheck(pb, TIER_COLOR[t] .. TIER_NAME[t] .. "|r", p[t], function(on)
+      WF:PlanSettings()[t] = on
+      Changed()
+    end)
+    if prev then cb:SetPoint("LEFT", prev.label, "RIGHT", 14, -1) else cb:SetPoint("TOPLEFT", 72, -88) end
+    prev = cb
+  end
+  local hard = NewCheck(pb, "skip hard turn-ins", p.hideHard, function(on)
+    WF:PlanSettings().hideHard = on
+    Changed()
+  end)
+  hard:SetPoint("LEFT", prev.label, "RIGHT", 30, -1)
+
+  -- Wo und wie teuer
+  RowLabel("Where", -122)
+  local zb = WF.ZoneButton(pb, 20, function() return WF:PlanSettings().zones end, function(self) WF:TogglePlanZones(self) end)
+  zb:SetPoint("TOPLEFT", 76, -117)
+  pb.zoneBtn = zb
+  local ml = NewLabel(pb, "GameFontNormalSmall", "Max per writ")
+  ml:SetPoint("LEFT", zb, "RIGHT", 24, 0)
+  local meb = CreateFrame("EditBox", nil, pb, "InputBoxTemplate")
+  meb:SetSize(44, 18)
+  meb:SetPoint("LEFT", ml, "RIGHT", 10, 0)
+  meb:SetAutoFocus(false)
+  meb:SetMaxLetters(6)
+  meb:SetText(p.maxPrice and tostring(p.maxPrice / 10000) or "")
+  local function SetMax(self)
+    local g = tonumber(((self:GetText() or ""):gsub(",", ".")))
+    WF:PlanSettings().maxPrice = (g and g > 0) and math.floor(g * 10000 + 0.5) or nil
+    self:ClearFocus()
+    Changed()
+  end
+  meb:SetScript("OnEnterPressed", SetMax)
+  meb:SetScript("OnEditFocusLost", SetMax)
+  meb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  local gl = NewLabel(pb, "GameFontHighlightSmall", "g  |cff888888(empty = any)|r")
+  gl:SetPoint("LEFT", meb, "RIGHT", 4, 0)
+
+  -- Ergebnis: vier Zahlenkacheln
+  pb.stats = {}
+  for i, name in ipairs({ "Writs", "Reputation", "Total cost", "Gold per rep" }) do
+    local s = CreateFrame("Frame", nil, pb)
+    s:SetSize(150, 40)
+    s:SetPoint("TOPLEFT", 16 + (i - 1) * 158, -148)
+    SetFlatBg(s, 1, 1, 1, 0.05)
+    local edge = s:CreateTexture(nil, "ARTWORK")
+    edge:SetPoint("TOPLEFT")
+    edge:SetPoint("BOTTOMLEFT")
+    edge:SetWidth(2)
+    edge:SetColorTexture(1, 0.82, 0, 0.6)
+    s.label = NewLabel(s, "GameFontDisableSmall", name)
+    s.label:SetPoint("TOPLEFT", 10, -5)
+    s.value = NewLabel(s, "GameFontHighlightLarge")
+    s.value:SetPoint("BOTTOMLEFT", 10, 5)
+    pb.stats[i] = s
+  end
+  pb.res1 = NewLabel(pb, "GameFontHighlight")
+  pb.res1:SetPoint("TOPLEFT", 16, -152)
+  pb.res2 = NewLabel(pb, "GameFontHighlightSmall")
+  pb.res2:SetPoint("TOPLEFT", 16, -196)
+  pb.res3 = NewLabel(pb, "GameFontHighlightSmall")
+  pb.res3:SetPoint("TOPLEFT", 16, -212)
+  for _, fs in ipairs({ pb.res1, pb.res2, pb.res3 }) do
+    fs:SetWidth(470)
+    fs:SetJustifyH("LEFT")
+  end
+  pb.res1:SetWidth(640)
+
+  local go = CreateFrame("Button", nil, pb, "UIPanelButtonTemplate")
+  go:SetSize(180, 26)
+  go:SetPoint("BOTTOMRIGHT", -12, 10)
+  go:SetText("Create shopping list")
+  go:SetScript("OnClick", function() WF:PlanCreate() end)
+  pb.go = go
+  local keep = NewCheck(pb, "add to current list", p.keep, function(on)
+    WF:PlanSettings().keep = on
+    Changed()
+  end)
+  keep:SetPoint("RIGHT", go, "LEFT", -120, 0)
+  pb.keep = keep
+end
+
+-- Ergebnis zeigen: Kacheln mit Zahlen oder eine Meldung an ihrer Stelle
+function WF.PlanStats(pb, values)
+  for i, s in ipairs(pb.stats) do
+    s:SetShown(values ~= nil)
+    if values then s.value:SetText(values[i] or "") end
+  end
+  pb.res1:SetShown(values == nil)
+end
+
+function WF:RefreshPlan()
+  local pb = frame and frame.rp and frame.rp.plan
+  if not pb then return end
+  local p = WF:PlanSettings()
+  local rp = frame.rp
+  local subs = {
+    rp.nextName and (rp.nextName .. (rp.remNext and ("  |cff999999" .. rp.remNext .. " rep|r") or "")) or "|cff888888unknown|r",
+    rp.afterName and (rp.afterName .. (rp.remAfter and ("  |cff999999" .. rp.remAfter .. " rep|r") or "")) or "|cff888888unknown|r",
+    "",
+  }
+  local titles = { "Next tier", "Tier after", "Custom" }
+  for i, b in ipairs(pb.goals) do
+    local on = p.goal == b.key
+    b.title:SetText(titles[i])
+    b.sub:SetText(subs[i])
+    b.title:SetTextColor(on and 1 or 0.75, on and 0.82 or 0.75, on and 0 or 0.75)
+    if b.SetBackdropColor then
+      if on then
+        b:SetBackdropColor(0.25, 0.2, 0.05, 0.95)
+        b:SetBackdropBorderColor(1, 0.82, 0, 1)
+      else
+        b:SetBackdropColor(0.06, 0.06, 0.06, 0.9)
+        b:SetBackdropBorderColor(0.4, 0.4, 0.4, 1)
+      end
+    end
+  end
+  pb.zoneBtn:SetText(WF.ZoneText(p.zones))
+
+  local need = WF:PlanNeed()
+  pb.res2:SetText("")
+  pb.res3:SetText("")
+  if not need then
+    WF.PlanStats(pb, nil)
+    pb.res1:SetText("|cff888888Your reputation could not be read. Enter the missing rep above or pick 'Custom'.|r")
+    pb.go:Disable()
+    return
+  end
+  if need <= 0 then
+    WF.PlanStats(pb, nil)
+    pb.res1:SetText("|cff00ff00Goal reached.|r")
+    pb.go:Disable()
+    return
+  end
+  local res = WF:PlanBuild(need)
+  pb.result = res
+  local n = #res.picks
+  if n == 0 and res.kept == 0 then
+    WF.PlanStats(pb, nil)
+    pb.res1:SetText("|cffff8080No writs on the AH fit these conditions.|r")
+    pb.res2:SetText("|cff999999Allow more tiers or zones, or raise the max price.|r")
+    pb.go:Disable()
+    return
+  end
+  WF.PlanStats(pb, {
+    tostring(n + res.kept),
+    "|cff00ff00+" .. res.rep .. "|r",
+    Money(res.cost),
+    res.rep > 0 and Money(res.cost / res.rep) or "-",
+  })
+  local counts = { A = 0, E = 0, J = 0 }
+  local zones = {}
+  for _, r in ipairs(res.picks) do
+    counts[r.tier] = counts[r.tier] + 1
+    zones[r.zone or UNKNOWN_ZONE] = true
+  end
+  local parts = {}
+  for _, t in ipairs({ "A", "E", "J" }) do
+    if counts[t] > 0 then parts[#parts + 1] = TIER_COLOR[t] .. counts[t] .. " " .. TIER_NAME[t] .. "|r" end
+  end
+  if res.kept > 0 then parts[#parts + 1] = "|cffffd100" .. res.kept .. " already on your list|r" end
+  local nz = 0
+  for _ in pairs(zones) do nz = nz + 1 end
+  pb.res2:SetText(table.concat(parts, ", ") .. (nz > 0 and ("   |cff999999" .. nz .. (nz == 1 and " zone" or " zones") .. "|r") or ""))
+  if res.short > 0 then
+    pb.res3:SetText(string.format("|cffff8080%d rep missing:|r |cff999999not enough matching writs today. The rest could come from %d receipts or tomorrow's writs.|r",
+      res.short, math.ceil(res.short / RECEIPT_REP)))
+  end
+  pb.go:SetEnabled(n > 0)
+end
+
+function WF:PlanCreate()
+  local pb = frame and frame.rp and frame.rp.plan
+  local res = pb and pb.result
+  if not res or #res.picks == 0 then return end
+  if not WF:PlanSettings().keep then wipe(WritFinderDB.shop) end
+  for _, r in ipairs(res.picks) do WF:SetShop(r.id, true) end
+  Print(string.format("Shopping list: %d writs for +%d rep, about %s.", #res.picks + res.kept, res.rep, Money(res.cost)))
+  WF:UpdatePins()
+  WF:OpenShopList()
+end
+
+-- Kontinent einer Zonenkarte: 0 = Eastern Kingdoms, 1 = Kalimdor
+WF.CONT_NAME = { [0] = "Eastern Kingdoms", [1] = "Kalimdor" }
+function WF.MapContinent(mapID)
+  if C_Map and C_Map.GetWorldPosFromMapPos and CreateVector2D then
+    local ok, c = pcall(C_Map.GetWorldPosFromMapPos, mapID, CreateVector2D(0.5, 0.5))
+    if ok and (c == 0 or c == 1) then return c end
+  end
+  if mapID == 1411 or mapID == 1412 or mapID == 1413 or mapID == 1454 or mapID == 1456 or mapID == 1457
+    or mapID == 2482 or (mapID >= 1438 and mapID <= 1452) then return 1 end
+  if (mapID >= 1415 and mapID <= 1437) or mapID == 1453 or mapID == 1455 or mapID == 1458 or mapID == 2548 then return 0 end
+end
+
+-- Abgabezonen nach Kontinent: { [0] = {...}, [1] = {...}, other = {...} }
+function WF.ZoneSets()
+  if WF.zoneSets then return WF.zoneSets end
+  local mapOf = {}
+  for id = FIRST_WRIT, LAST_WRIT do
+    if TargetName(id) then
+      local l = Loc(id)
+      if l.zone and l.mapID and not mapOf[l.zone] then mapOf[l.zone] = l.mapID end
+    end
+  end
+  local sets = { [0] = {}, [1] = {}, other = {} }
+  for _, z in ipairs(ZoneList()) do
+    local c = mapOf[z] and WF.MapContinent(mapOf[z])
+    local list = c and sets[c] or sets.other
+    list[#list + 1] = z
+  end
+  WF.zoneSets = sets
+  return sets
+end
+
+-- "all", 0 oder 1, wenn die Auswahl genau einem Kontinent entspricht; sonst nil und die Anzahl
+function WF.ZoneMode(zones)
+  if next(zones) == nil then return "all" end
+  local n = 0
+  for _ in pairs(zones) do n = n + 1 end
+  local sets = WF.ZoneSets()
+  for c = 0, 1 do
+    if #sets[c] > 0 and #sets[c] == n then
+      local all = true
+      for _, z in ipairs(sets[c]) do if not zones[z] then all = false break end end
+      if all then return c end
+    end
+  end
+  return nil, n
+end
+
+-- Kurzer Text fuer den Zonen-Knopf
+function WF.ZoneText(zones)
+  local mode, n = WF.ZoneMode(zones)
+  if mode == "all" then return "Zones: All" end
+  if mode == 0 then return "Zones: E. Kingdoms" end
+  if mode == 1 then return "Zones: Kalimdor" end
+  if n == 1 then
+    local z = next(zones)
+    if #z <= 18 then return z end
+  end
+  return "Zones: " .. n
+end
+
+-- Zonen-Knopf: 140 breit, Tooltip mit den gewaehlten Zonen
+function WF.ZoneButton(parent, height, getZones, onClick)
+  local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+  b:SetSize(140, height)
+  b:SetScript("OnClick", onClick)
+  b:SetScript("OnEnter", function(self)
+    local zs = {}
+    for z in pairs(getZones()) do zs[#zs + 1] = z end
+    table.sort(zs)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Turn-in zones")
+    GameTooltip:AddLine(#zs == 0 and "All zones" or table.concat(zs, ", "), 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  return b
+end
+
+-- Zonen-Popup: Mehrfachauswahl, nach Kontinent, mit Schnellwahl
+function WF.MakeZonePopup(name, parent, getZones, onChange)
+  local COLW, ROWH = 150, 18
+  local sets = WF.ZoneSets()
+  local m = CreateFrame("Frame", name, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  m:SetFrameStrata("FULLSCREEN_DIALOG")
+  m:EnableMouse(true)
+  m:SetClampedToScreen(true)
+  if m.SetBackdrop then
+    m:SetBackdrop({
+      bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+      tile = true, tileSize = 16, edgeSize = 14,
+      insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    m:SetBackdropColor(0.04, 0.04, 0.04, 1)
+    m:SetBackdropBorderColor(0.7, 0.7, 0.7, 1)
+  end
+  -- fester Grund, damit nichts durchscheint
+  local solid = m:CreateTexture(nil, "BACKGROUND", nil, -8)
+  solid:SetPoint("TOPLEFT", 3, -3)
+  solid:SetPoint("BOTTOMRIGHT", -3, 3)
+  solid:SetColorTexture(0.04, 0.04, 0.04, 1)
+  tinsert(UISpecialFrames, name)
+
+  local title = NewLabel(m, "GameFontNormal", "Turn-in zones")
+  title:SetPoint("TOPLEFT", 12, -11)
+  local tip = NewLabel(m, "GameFontDisableSmall", "Click zones to pick several.")
+  tip:SetPoint("LEFT", title, "RIGHT", 12, 0)
+  local close = CreateFrame("Button", nil, m, "UIPanelCloseButton")
+  close:SetSize(24, 24)
+  close:SetPoint("TOPRIGHT", -3, -3)
+
+  local function Changed()
+    m.Paint()
+    onChange()
+  end
+
+  -- Schnellwahl: alle, ein Kontinent
+  m.chips = {}
+  local px = 12
+  for i, key in ipairs({ "all", 0, 1 }) do
+    local c = CreateFrame("Button", nil, m, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    if c.SetBackdrop then
+      c:SetBackdrop({
+        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = 10,
+        insets = { left = 2, right = 2, top = 2, bottom = 2 },
+      })
+    end
+    c.text = NewLabel(c, "GameFontHighlightSmall", key == "all" and "All zones" or (WF.CONT_NAME[key] .. " only"))
+    c.text:SetPoint("CENTER")
+    c:SetSize(c.text:GetStringWidth() + 28, 22)
+    c:SetPoint("TOPLEFT", px, -32)
+    px = px + c:GetWidth() + 6
+    local hl = c:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetPoint("TOPLEFT", 2, -2)
+    hl:SetPoint("BOTTOMRIGHT", -2, 2)
+    hl:SetColorTexture(1, 0.82, 0, 0.1)
+    c.key = key
+    c:SetScript("OnClick", function(self)
+      local zones = getZones()
+      wipe(zones)
+      if self.key ~= "all" then
+        for _, z in ipairs(sets[self.key]) do zones[z] = true end
+      end
+      Changed()
+    end)
+    m.chips[i] = c
+  end
+
+  local function Row(z)
+    local b = CreateFrame("Button", nil, m)
+    b:SetSize(COLW - 4, ROWH)
+    b.bg = SetFlatBg(b, 1, 0.82, 0, 0)
+    local hl = b:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 1, 1, 0.1)
+    b.box = b:CreateTexture(nil, "ARTWORK")
+    b.box:SetSize(16, 16)
+    b.box:SetPoint("LEFT", 0, 0)
+    b.box:SetTexture("Interface\\Buttons\\UI-CheckBox-Up")
+    b.check = b:CreateTexture(nil, "OVERLAY")
+    b.check:SetAllPoints(b.box)
+    b.check:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
+    b.count = NewLabel(b, "GameFontDisableSmall")
+    b.count:SetPoint("RIGHT", -4, 0)
+    b.name = NewLabel(b, "GameFontHighlightSmall", z)
+    b.name:SetPoint("LEFT", 18, 0)
+    b.name:SetPoint("RIGHT", b.count, "LEFT", -4, 0)
+    b.name:SetJustifyH("LEFT")
+    if b.name.SetWordWrap then b.name:SetWordWrap(false) end
+    b.zone = z
+    b:SetScript("OnClick", function(self)
+      local zones = getZones()
+      zones[self.zone] = (not zones[self.zone]) or nil
+      Changed()
+    end)
+    return b
+  end
+
+  -- Zwei Bloecke nebeneinander, je zwei Spalten
+  m.rows, m.heads = {}, {}
+  local perCol = math.max(math.ceil(#sets[0] / 2), math.ceil(#sets[1] / 2), 1)
+  local top = -66
+  for c = 0, 1 do
+    local x0 = 12 + c * (2 * COLW + 18)
+    local h = NewLabel(m, "GameFontNormalSmall")
+    h:SetPoint("TOPLEFT", x0, top)
+    m.heads[c] = h
+    for i, z in ipairs(sets[c]) do
+      local b = Row(z)
+      b:SetPoint("TOPLEFT", x0 + math.floor((i - 1) / perCol) * COLW, top - 16 - ((i - 1) % perCol) * ROWH)
+      m.rows[#m.rows + 1] = b
+    end
+  end
+  local line = m:CreateTexture(nil, "ARTWORK")
+  line:SetColorTexture(1, 0.82, 0, 0.2)
+  line:SetWidth(1)
+  line:SetPoint("TOPLEFT", 12 + 2 * COLW + 8, top + 2)
+  line:SetHeight(16 + perCol * ROWH)
+  local bottom = top - 16 - perCol * ROWH
+  if #sets.other > 0 then
+    local h = NewLabel(m, "GameFontNormalSmall", "Other")
+    h:SetPoint("TOPLEFT", 12, bottom - 8)
+    for i, z in ipairs(sets.other) do
+      local b = Row(z)
+      b:SetPoint("TOPLEFT", 12 + ((i - 1) % 4) * COLW, bottom - 24 - math.floor((i - 1) / 4) * ROWH)
+      m.rows[#m.rows + 1] = b
+    end
+    bottom = bottom - 24 - math.ceil(#sets.other / 4) * ROWH
+  end
+  m:SetSize(24 + 4 * COLW + 18, -bottom + 12)
+
+  function m.Paint()
+    local zones = getZones()
+    local mode = WF.ZoneMode(zones)
+    for _, c in ipairs(m.chips) do
+      local on = mode == c.key
+      if c.SetBackdropColor then
+        c:SetBackdropColor(on and 0.25 or 0.08, on and 0.2 or 0.08, on and 0.05 or 0.08, 1)
+        c:SetBackdropBorderColor(on and 1 or 0.45, on and 0.82 or 0.45, on and 0 or 0.45, 1)
+      end
+      c.text:SetTextColor(on and 1 or 0.85, on and 0.82 or 0.85, on and 0 or 0.85)
+    end
+    local counts = m.counts or {}
+    for c = 0, 1 do
+      local n = 0
+      for _, z in ipairs(sets[c]) do n = n + (counts[z] or 0) end
+      m.heads[c]:SetText(WF.CONT_NAME[c] .. "  |cff888888" .. n .. (n == 1 and " writ|r" or " writs|r"))
+    end
+    local any = mode == "all"
+    for _, b in ipairs(m.rows) do
+      local on = zones[b.zone] and true or false
+      local n = counts[b.zone] or 0
+      b.check:SetShown(on or any)
+      b.check:SetAlpha(on and 1 or 0.35)
+      b.bg:SetColorTexture(1, 0.82, 0, on and 0.12 or 0)
+      b.count:SetText(n)
+      if n > 0 then b.name:SetTextColor(1, 1, 1) else b.name:SetTextColor(0.5, 0.5, 0.5) end
+    end
+  end
+  m:Hide()
+  return m
+end
+
+-- Popup zeigen: counts = Writs je Zone, above = ueber dem Knopf statt darunter
+function WF.ShowZonePopup(m, anchor, counts, above)
+  m.counts = counts
+  m.Paint()
+  m:ClearAllPoints()
+  if above then
+    m:SetPoint("BOTTOMLEFT", anchor, "TOPLEFT", 0, 2)
+  else
+    m:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+  end
+  m:Show()
+end
+
+-- Zonen fuer den Generator
+function WF:TogglePlanZones(anchor)
+  local m = WF.planZoneMenu
+  if m and m:IsShown() then m:Hide() return end
+  if not m then
+    m = WF.MakeZonePopup("WritFinderPlanZones", frame.rp,
+      function() return WF:PlanSettings().zones end,
+      function() WF:RefreshPlan() end)
+    WF.planZoneMenu = m
+  end
+  if PF.menu then PF.menu:Hide() end
+  local counts = {}
+  for _, r in ipairs(WF:PlanCandidates(true)) do
+    local z = r.zone or UNKNOWN_ZONE
+    counts[z] = (counts[z] or 0) + 1
+  end
+  WF.ShowZonePopup(m, anchor, counts, true)
+end
+
+-- Zonenfilter im Writs-Tab
+function WF:ToggleZoneMenu(anchor)
+  if zoneMenu and zoneMenu:IsShown() then zoneMenu:Hide() return end
+  if not zoneMenu then
+    zoneMenu = WF.MakeZonePopup("WritFinderZoneMenu", frame,
+      function() return Filter().zones end,
+      function() WF:Refresh(); WF:UpdatePins() end)
+  end
+  if PF.menu then PF.menu:Hide() end
+  local counts = {}
+  local rows, missing = WF:Compute(true)
+  for _, r in ipairs(rows) do
+    local z = r.zone or UNKNOWN_ZONE
+    counts[z] = (counts[z] or 0) + 1
+  end
+  if Filter().showMissing then
+    for _, r in ipairs(missing) do
+      local z = r.zone or UNKNOWN_ZONE
+      counts[z] = (counts[z] or 0) + 1
+    end
+  end
+  WF.ShowZonePopup(zoneMenu, anchor, counts, false)
 end
 
 -- Writs: die n guenstigsten verschiedenen Angebote dieser Stufe (jedes nur einmal am Tag)
@@ -3705,6 +4782,7 @@ function WF:RefreshRep(fromButton)
   mix[2]:SetText("")
   mix[3]:SetText(remNext and MixText(remNext, cheap) or "|cff888888-|r")
   mix[4]:SetText(remAfter and MixText(remAfter, cheap) or "|cff888888-|r")
+  rp.sum.info:SetText(remNext and ((nextSt and ("To " .. nextSt.name .. ": ") or "") .. MixText(remNext, cheap)) or "|cff888888Click to show how many turn-ins you need|r")
 
   local favor = GetFavor()
   if favor then
@@ -3713,6 +4791,10 @@ function WF:RefreshRep(fromButton)
   else
     rp.favor:SetText("")
   end
+
+  rp.remNext, rp.remAfter = remNext, remAfter
+  rp.nextName, rp.afterName = nextSt and nextSt.name, afterSt and afterSt.name
+  WF:RefreshPlan()
 
   WF:SetStatus(fromButton and "Reputation recalculated." or "Rep calculator")
 end
@@ -3804,10 +4886,7 @@ local function CreateShopRow(parent, index)
     if WF.focusID == r.id then WF.focusID = nil; WF:UpdatePins() else WF:ShowOnMap(r) end
     WF:Refresh()
   end)
-  row.btnWrit = Btn(722, function() return "Search writ on AH" end, function(r)
-    if not WF.ahOpen then Print("Open the auction house first.") return end
-    WF:SearchAH({ WritItemName(r) })
-  end)
+  row.btnWrit = Btn(722, WF.WritTip, WF.WritClick)
   row.btnItem = Btn(744, function() return "Search item on AH" end, function(r)
     if not WF.ahOpen then Print("Open the auction house first.") return end
     WF:SearchAH({ r.target })
@@ -3836,10 +4915,10 @@ local function FillShopRow(row, r)
   c.idx:SetText(r.order and ("|cffffd100" .. r.order .. "|r") or "|cff888888-|r")
   c.tier:SetText(TIER_COLOR[r.tier] .. TIER_NAME[r.tier] .. "|r")
   c.target:SetText((r.hard and "|cffff6060" or "|cffffffff") .. r.target .. "|r")
-  if r.haveWrit then c.writ:SetText("|cff00ff00have|r")
+  if r.haveWrit then c.writ:SetText(WF.HaveText(r.id, 1, "have"))
   elseif r.writPrice then c.writ:SetText(Money(r.writPrice))
   else c.writ:SetText("|cffff6060not on AH|r") end
-  if r.haveItem then c.item:SetText("|cff00ff00have|r")
+  if r.haveItem then c.item:SetText(r.itemID and WF.HaveText(r.itemID, r.qty, "have") or "|cff00ff00have|r")
   elseif r.itemPrice then c.item:SetText(Money(r.itemPrice) .. (r.qty > 1 and (" x" .. r.qty) or ""))
   else c.item:SetText("|cffff6060not on AH|r") end
   local st
@@ -3855,7 +4934,14 @@ local function FillShopRow(row, r)
   else st = "|cffffd100buy item|r" end
   c.status:SetText(st)
   local loc = r.loc
-  c.zone:SetText((loc.subzone and loc.subzone ~= loc.zone) and loc.subzone or (loc.zone or UNKNOWN_ZONE))
+  local zoneTxt = (loc.subzone and loc.subzone ~= loc.zone) and loc.subzone or (loc.zone or UNKNOWN_ZONE)
+  -- Flug oder Schiff noetig: Symbol davor, der Weg steht im Tooltip
+  local stop = WF.routeStop and WF.routeStop[r.id]
+  if stop and stop.hint and not r.done then
+    local icon = stop.hint:find("^fly") and "Interface\\TaxiFrame\\UI-Taxi-Icon-Green" or "Interface\\Icons\\INV_Misc_Spyglass_02"
+    zoneTxt = "|T" .. icon .. ":12:12|t " .. zoneTxt
+  end
+  c.zone:SetText(zoneTxt)
   local hasLoc = loc.mapID and loc.x
   row.btnMap.tex:SetTexture(ICON_MAP)
   row.btnMap.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
@@ -3863,8 +4949,9 @@ local function FillShopRow(row, r)
   row.btnMap:SetAlpha(hasLoc and 1 or 0.5)
   row.btnWrit.tex:SetTexture(ItemIcon(r.id) or ICON_SCROLL)
   row.btnWrit.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-  row.btnWrit.tex:SetDesaturated(not WF.ahOpen or r.haveWrit)
-  row.btnWrit:SetAlpha((WF.ahOpen and not r.haveWrit) and 1 or 0.5)
+  local writOK = WF.ahOpen and not r.haveWrit and not WF.ItemMissing(r)
+  row.btnWrit.tex:SetDesaturated(not writOK)
+  row.btnWrit:SetAlpha(writOK and 1 or 0.5)
   row.btnItem.tex:SetTexture(ItemIcon(r.itemID) or ICON_UNKNOWN)
   row.btnItem.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   row.btnItem.tex:SetDesaturated(not WF.ahOpen or r.haveItem)
@@ -3875,12 +4962,60 @@ local function FillShopRow(row, r)
 end
 
 function WF:CreateShopPanel(sp)
+  local ROW = WF.BAR_ROW
+  local Place, Tip = WF.BarPlace, WF.BarTip
+
+  -- Filterleiste: Route-Optionen, rechts "Show route"
+  local bar = WF.FilterBar(sp)
+  WF.BarName(bar, 1, "Route")
+  local function travelChanged() WF:UpdatePins(); WF:Refresh() end
+  local routeCb = Place(bar, 1, NewCheck(bar, "Route on map", WritFinderDB.shopRoute, function(on)
+    WritFinderDB.shopRoute = on
+    WF:UpdatePins()
+  end))
+  Tip(routeCb, "Route on map", "Draws the shopping list on the world map as one route, with numbered stops. It stays there when this window is closed.")
+  sp.routeCb = routeCb
+  sp.flyCb = Place(bar, 1, NewCheck(bar, "Flight paths", true, function(on) WritFinderDB.travelFly = on; travelChanged() end), routeCb)
+  Tip(sp.flyCb, "Flight paths", "The route counts in flights between the flight paths this character has learned. WritFinder learns them when you open a flight master's map.")
+  sp.boatCb = Place(bar, 1, NewCheck(bar, "Boats, zeppelins, tram", true, function(on) WritFinderDB.travelBoat = on; travelChanged() end), sp.flyCb)
+  Tip(sp.boatCb, "Boats, zeppelins, tram", "The route may take a boat, a zeppelin or the Deeprun Tram, with a few minutes for waiting.")
+  sp.arrowCb = Place(bar, 1, NewCheck(bar, "Arrow", true, function(on)
+    WritFinderDB.arrow = on
+    if WF.Arrow then WF.Arrow.Check() end
+  end), sp.boatCb)
+  Tip(sp.arrowCb, "Arrow", "A small arrow on your screen that points to the next place on the route and says what to do there: walk to a flight master, fly, take a boat or turn in. Drag it to move it, right-click it to hide it.")
+
+  local show = CreateFrame("Button", nil, bar, "UIPanelButtonTemplate")
+  show:SetSize(120, 22)
+  show:SetPoint("RIGHT", bar, "TOPRIGHT", -8, ROW[1])
+  show:SetText("Show route")
+  show:SetScript("OnClick", function() WF:ShowRoute() end)
+  show:SetMotionScriptsWhileDisabled(true)
+  Tip(show, "Show route", "Turns the route on and opens the world map.")
+  sp.routeBtn = show
+
+  -- zweite Zeile: Flugkosten unter "Flight paths", rechts die Zeit
+  sp.flyCost = NewLabel(bar, "GameFontHighlightSmall")
+  sp.flyCost:SetPoint("LEFT", sp.flyCb, "LEFT", 4, ROW[2] - ROW[1])
+  sp.flyCost:SetWidth(300)
+  sp.flyCost:SetJustifyH("LEFT")
+  if sp.flyCost.SetWordWrap then sp.flyCost:SetWordWrap(false) end
+  sp.travelInfo = NewLabel(bar, "GameFontHighlightSmall")
+  sp.travelInfo:SetPoint("RIGHT", bar, "TOPRIGHT", -10, ROW[2])
+  sp.travelInfo:SetWidth(340)
+  sp.travelInfo:SetJustifyH("RIGHT")
+  if sp.travelInfo.SetWordWrap then sp.travelInfo:SetWordWrap(false) end
+
+  -- unten: Zusammenfassung und Knoepfe
   sp.summary = NewLabel(sp, "GameFontHighlight")
-  sp.summary:SetPoint("TOPLEFT", 16, -12)
+  sp.summary:SetPoint("BOTTOMLEFT", 16, 16)
+  sp.summary:SetWidth(480)
+  sp.summary:SetJustifyH("LEFT")
+  if sp.summary.SetWordWrap then sp.summary:SetWordWrap(false) end
 
   local clear = CreateFrame("Button", nil, sp, "UIPanelButtonTemplate")
   clear:SetSize(100, 22)
-  clear:SetPoint("TOPRIGHT", -16, -8)
+  clear:SetPoint("BOTTOMRIGHT", -16, 10)
   clear:SetText("Clear list")
   clear:SetScript("OnClick", function()
     wipe(WritFinderDB.shop)
@@ -3909,27 +5044,66 @@ function WF:CreateShopPanel(sp)
   buy:SetScript("OnLeave", function() GameTooltip:Hide() end)
   sp.buyBtn = buy
 
-  local routeCb = NewCheck(sp, "Route on map", WritFinderDB.shopRoute, function(on)
-    WritFinderDB.shopRoute = on
-    WF:UpdatePins()
-  end)
-  routeCb:SetPoint("RIGHT", buy, "LEFT", -110, 0)
-  sp.routeCb = routeCb
-
   local h = MakeHeader(sp, SCOLS)
-  h:SetPoint("TOPLEFT", 14, -38)
+  h:SetPoint("TOPLEFT", 14, -68)
+  sp.header = h
   sp.list = MakeList(sp, "WritFinderShopScroll")
-  sp.list.sf:ClearAllPoints()
-  sp.list.sf:SetPoint("TOPLEFT", 14, -58)
-  sp.list.sf:SetPoint("BOTTOMRIGHT", -34, 40)
+  sp.listBottom = 60
+  sp.list.footer:ClearAllPoints()
+  sp.list.footer:SetPoint("BOTTOMLEFT", 16, 42)
+end
+
+-- Route einschalten und die Weltkarte oeffnen
+function WF:ShowRoute()
+  WritFinderDB.shopRoute = true
+  WritFinderDB.mapPins = true
+  WF:UpdatePins()
+  WF:Refresh()
+  local OM = _G.OpenMapAPI
+  if OM and OM.RefreshMenuToggles then pcall(OM.RefreshMenuToggles) end
+  if WorldMapFrame and not WorldMapFrame:IsShown() then
+    if ToggleWorldMap then ToggleWorldMap() else ShowUIPanel(WorldMapFrame) end
+  end
+  -- ohne OpenMap: Kontinent des ersten Stopps zeigen
+  if OM and OM.major == 1 and OM.IsStitched and OM.IsStitched() then return end
+  local first
+  for id, n in pairs(WF.routeOrder or {}) do
+    if n == 1 then first = id end
+  end
+  local loc = first and Loc(first)
+  local c = loc and loc.mapID and WF.MapContinent(loc.mapID)
+  if c then
+    C_Timer.After(0.1, function()
+      if WorldMapFrame and WorldMapFrame.SetMapID then WorldMapFrame:SetMapID(c == 1 and 1414 or 1415) end
+    end)
+  end
 end
 
 function WF:RefreshShop()
   local sp = frame.sp
   sp.routeCb:SetChecked(WritFinderDB.shopRoute and true or false)
+  local TV = WF.Travel
+  sp.flyCb:SetChecked(WritFinderDB.travelFly ~= false)
+  sp.boatCb:SetChecked(WritFinderDB.travelBoat ~= false)
+  sp.arrowCb:SetChecked(WritFinderDB.arrow ~= false)
+  local info = ""
+  if TV and WritFinderDB.shopRoute and WF.routeTotal and WF.routeTotal > 0 then
+    info = "Route: about " .. TV.Clock(WF.routeTotal) .. "  |cff777777(straight lines, mountains not counted)|r"
+  end
+  sp.travelInfo:SetText(info)
+  -- Flugkosten unter "Flight paths"
+  local fc = ""
+  if TV and TV.UseFlights() and not TV.HasLearned() then
+    fc = "|cffff8060Open a flight master's map once to use your flight paths.|r"
+  elseif TV and TV.UseFlights() and WritFinderDB.shopRoute and WF.routeTotal then
+    fc = (WF.routeCost and WF.routeCost > 0) and ("Flights on this route: about " .. Money(WF.routeCost))
+      or "|cff999999No flights on this route.|r"
+  end
+  sp.flyCost:SetText(fc)
   sp.updBtn:SetEnabled(WF.ahOpen and true or false)
   sp.buyBtn:SetEnabled(WF.ahOpen and true or false)
   local data = WF:ShopRows()
+  sp.routeBtn:SetEnabled(#data > 0)
   local list = sp.list
   for i, r in ipairs(data) do
     local row = list.rows[i]
@@ -4090,12 +5264,19 @@ end
 local liveBatch = {}
 function WF:OnLiveResults(event, arg1)
   WF:NoteAHResult()
+  if WF.verify then WF:VerifyOnEvent(event, arg1) end
   local C = C_AuctionHouse
   if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
     if not (C and C.GetBrowseResults) then return end
     for _, r in ipairs(C.GetBrowseResults() or {}) do
       local id = r.itemKey and r.itemKey.itemID
-      if id and r.minPrice and r.minPrice > 0 then WF:SetLivePrice(id, r.minPrice) end
+      -- Varianten mit Suffix ("... of the Owl") sind nicht das gesuchte Item
+      local plain = not r.itemKey.itemSuffix or r.itemKey.itemSuffix == 0
+      if id and WritFinderDB.debug and WF.goneCheck and WF.goneCheck.ids[id] then
+        WF.Debug("AH lists " .. id .. " at " .. tostring(r.minPrice) .. " (ilvl " .. tostring(r.itemKey.itemLevel)
+          .. ", suffix " .. tostring(r.itemKey.itemSuffix) .. ", count " .. tostring(r.totalQuantity) .. ")")
+      end
+      if id and plain and r.minPrice and r.minPrice > 0 then WF:SetLivePrice(id, r.minPrice) end
     end
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     local id = arg1
@@ -4171,18 +5352,24 @@ local GONE_QUIET = 4     -- Sekunden ohne neue Ergebnisse = Suche fertig
 local GONE_MAX = 60      -- spaetestens dann auswerten
 
 -- fromShop = Suche kam von "Show in AH": nach dem Entfernen die Restliste neu suchen
-function WF:StartGoneCheck(names, fromShop)
+-- sure = die Suche lief sicher (Auctionator); bleibt das AH dann stumm, gibt es nichts
+function WF:StartGoneCheck(names, fromShop, sure)
   local chk = WF.goneCheck
   if not chk then
     chk = { ids = {}, events = 0 }
     WF.goneCheck = chk
-    chk.ticker = C_Timer.NewTicker(0.5, function() WF:TickGoneCheck() end)
+    chk.ticker = C_Timer.NewTicker(0.5, function()
+      local ok, err = pcall(WF.TickGoneCheck, WF)
+      if not ok then WF:CancelGoneCheck(); WF.Debug("error: " .. tostring(err)) end
+    end)
   end
   local now = GetTime()
   chk.started, chk.last = now, now
   chk.fromShop = chk.fromShop or fromShop
+  chk.sure = chk.sure or sure
   for _, n in ipairs(names) do
     local id = IDByName(n)
+    WF.Debug("search started: " .. n .. " = " .. tostring(id))
     if id then chk.ids[id] = { name = n, t0 = time() } end
   end
 end
@@ -4200,6 +5387,7 @@ function WF:CancelGoneCheck()
   local chk = WF.goneCheck
   if chk and chk.ticker then chk.ticker:Cancel() end
   WF.goneCheck = nil
+  WF.verify = nil
 end
 
 function WF:TickGoneCheck()
@@ -4208,36 +5396,142 @@ function WF:TickGoneCheck()
   local now = GetTime()
   if now - chk.last < GONE_QUIET and now - chk.started < GONE_MAX then return end
   WF:CancelGoneCheck()
-  -- ohne jede Antwort ist die Suche wohl gar nicht gelaufen: nichts als ausverkauft markieren
-  if chk.events == 0 then return end
-  local gone = {}
+  local unseen = {}
   local pt = WritFinderDB.priceTime or {}
   for id, e in pairs(chk.ids) do
-    if not pt[id] or pt[id] < e.t0 then
-      WF:SetLivePrice(id, nil)
-      gone[id] = true
-    end
+    if not pt[id] or pt[id] < e.t0 then unseen[#unseen + 1] = id
+    else WF.Debug("search: saw " .. e.name .. " (" .. id .. ") at " .. tostring(WritFinderDB.prices[id])) end
   end
+  local ran = chk.events > 0 or chk.sure or false
+  WF.Debug("search done: " .. chk.events .. " AH answers, " .. #unseen .. " not seen")
+  if #unseen == 0 then return end
+  -- Nicht gesehen heisst noch nicht ausverkauft: direkt beim AH nachfragen
+  local C = C_AuctionHouse
+  if C and C.SendSearchQuery and WF.ItemKey and not WF.ABBusy() then
+    WF:VerifyGone(unseen, ran, chk.fromShop)
+  elseif ran then
+    -- (ohne jede Antwort ist die Suche wohl gar nicht gelaufen: dann nichts markieren)
+    WF:MarkGone(unseen, chk.fromShop)
+  end
+end
+
+-- Eine nach der anderen direkt suchen; was dabei nichts liefert, ist wirklich weg
+function WF:VerifyGone(ids, fallback, fromShop)
+  WF.verify = { list = ids, i = 0, gone = {}, unknown = {}, fallback = fallback, fromShop = fromShop }
+  WF:VerifyNext()
+end
+
+function WF:VerifyNext()
+  local v = WF.verify
+  if not v then return end
+  v.i = v.i + 1
+  local id = v.list[v.i]
+  if not id then
+    WF.verify = nil
+    local gone = {}
+    for _, g in ipairs(v.gone) do gone[#gone + 1] = g end
+    -- ohne Antwort: wie bisher nach der Auctionator-Suche entscheiden
+    if v.fallback then for _, u in ipairs(v.unknown) do gone[#gone + 1] = u end end
+    if #gone > 0 then WF:MarkGone(gone, v.fromShop) else WF:Refresh() end
+    return
+  end
+  v.id, v.tries, v.alt, v.waitSaid = id, 0, false, nil
+  WF.Debug("verify " .. id .. " (" .. (GetName(id) or "?") .. "): asking the AH directly")
+  local token = {}
+  v.token = token
+  WF:VerifySend()
+  C_Timer.After(8, function()
+    if WF.verify == v and v.token == token then
+      WF.Debug("verify " .. id .. ": no answer from the AH")
+      v.unknown[#v.unknown + 1] = id
+      WF:VerifyNext()
+    end
+  end)
+end
+
+function WF:VerifySend()
+  local v = WF.verify
+  if not v or not v.id or not WF.ahOpen then return end
+  local C = C_AuctionHouse
+  local id = v.id
+  local key, gear = WF.ItemKey(id, v.alt)
+  v.gear = gear
+  if (C.IsThrottledMessageSystemReady and not C.IsThrottledMessageSystemReady())
+    or (C.GetItemKeyInfo and not C.GetItemKeyInfo(key)) then
+    if not v.waitSaid then v.waitSaid = true; WF.Debug("verify " .. id .. ": waiting for the AH / item info") end
+    C_Timer.After(0.2, function() if WF.verify == v and v.id == id then WF:VerifySend() end end)
+    return
+  end
+  pcall(C.SendSearchQuery, key, { { sortOrder = 0, reverseSort = false } }, false)
+end
+
+function WF:VerifyOnEvent(event, arg1)
+  local v = WF.verify
+  if not v or not v.id then return end
+  local C = C_AuctionHouse
+  local id = v.id
+  local has, full, qty, n
+  if event == "COMMODITY_SEARCH_RESULTS_UPDATED" and arg1 == id then
+    has = C.HasSearchResults and C.HasSearchResults(C.MakeItemKey(id))
+    full = C.HasFullCommoditySearchResults and C.HasFullCommoditySearchResults(id)
+    qty = C.GetCommoditySearchResultsQuantity and C.GetCommoditySearchResultsQuantity(id)
+    n = C.GetNumCommoditySearchResults and C.GetNumCommoditySearchResults(id) or 0
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" and type(arg1) == "table" and arg1.itemID == id then
+    has = C.HasSearchResults and C.HasSearchResults(arg1)
+    full = C.HasFullItemSearchResults and C.HasFullItemSearchResults(arg1)
+    qty = C.GetItemSearchResultsQuantity and C.GetItemSearchResultsQuantity(arg1)
+    n = C.GetNumItemSearchResults and C.GetNumItemSearchResults(arg1) or 0
+  else
+    return
+  end
+  local function Next() v.token = nil; v.id = nil; C_Timer.After(0.1, function() WF:VerifyNext() end) end
+  WF.Debug("verify " .. id .. (v.alt and " (no ilvl)" or "") .. ": has=" .. tostring(has) .. " full=" .. tostring(full)
+    .. " qty=" .. tostring(qty) .. " n=" .. tostring(n) .. " try=" .. v.tries)
+  if n > 0 then Next() return end   -- gibt es noch, den Preis setzt OnLiveResults
+  -- leere Antwort: kann "noch nicht da" heissen, darum ein paar Mal nachfragen.
+  -- Bleibt sie leer, hat das AH geantwortet: es gibt keins.
+  if ((has == false) or (has and full == false and (qty or 0) == 0)) and v.tries < 3 then
+    v.tries = v.tries + 1
+    C_Timer.After(0.5, function() if WF.verify == v and v.id == id then WF:VerifySend() end end)
+    return
+  end
+  if v.gear and not v.alt then        -- Ausruestung: einmal ohne Itemlevel probieren
+    v.alt, v.tries = true, 0
+    WF:VerifySend()
+    return
+  end
+  v.gone[#v.gone + 1] = id
+  Next()
+end
+
+-- Als ausverkauft markieren; Einkaufsliste: Popup fuer Writs, denen jetzt eine Haelfte fehlt
+function WF:MarkGone(ids, fromShop)
+  local gone, names = {}, {}
+  for _, id in ipairs(ids) do
+    WF:SetLivePrice(id, nil)
+    gone[id] = true
+    names[#names + 1] = GetName(id) or ("item " .. id)
+  end
+  if #names > 0 then Print("Not on the AH: " .. table.concat(names, ", ")) end
   WF.liveChanged = false
-  if not next(gone) then return end
 
   -- Einkaufsliste: Writs, bei denen jetzt Writ oder Item fehlt (selbst herstellbar zaehlt nicht als fehlend)
-  local ids, lines = {}, {}
+  local rowIDs, lines = {}, {}
   for _, r in ipairs(WF:ShopRows()) do
     if not r.done and not r.bought then
       local iid = IDByName(r.target)
       if not r.haveItem and not r.itemPrice and iid and gone[iid] then
-        ids[#ids + 1] = r.id
+        rowIDs[#rowIDs + 1] = r.id
         lines[#lines + 1] = r.target .. " |cff999999(item sold out)|r"
       elseif not r.haveWrit and not r.writPrice and gone[r.id] then
-        ids[#ids + 1] = r.id
+        rowIDs[#rowIDs + 1] = r.id
         lines[#lines + 1] = r.target .. " |cff999999(writ sold out)|r"
       end
     end
   end
   WF:Refresh()
   WF:UpdatePins()
-  if #ids > 0 then WF:ShowGonePopup(ids, lines, chk.fromShop) end
+  if #rowIDs > 0 then WF:ShowGonePopup(rowIDs, lines, fromShop) end
 end
 
 -- Kurzes Popup: was weg ist, fliegt nach OK aus Einkaufsliste und Route
@@ -4372,9 +5666,10 @@ local function ABFrame()
   f.cancel:SetSize(100, 24)
   f.cancel:SetText("Cancel")
   f.cancel:SetScript("OnClick", function() f:Hide() end)
+  -- erst verstecken, dann OnHide setzen: sonst bricht das erste Oeffnen den Lauf gleich wieder ab
+  f:Hide()
   f:SetScript("OnHide", function() WF:ABStop() end)
   tinsert(UISpecialFrames, "WritFinderBuyFrame")
-  f:Hide()
   AB.frame = f
   return f
 end
@@ -4410,7 +5705,10 @@ local function PartText(c, part)
   local need, cost, st
   if part == "writ" then need, cost, st = c.needWrit, c.writCost, c.writState
   else need, cost, st = c.needItem, c.itemCost, c.itemState end
-  if not need then return "|cff00ff00have|r" end
+  if not need then
+    if part == "writ" then return WF.HaveText(c.writID, 1, "have") end
+    return c.itemID and WF.HaveText(c.itemID, c.r.qty, "have") or "|cff00ff00have|r"
+  end
   if AB.state == "scan" then return "|cff888888...|r" end
   if part == "item" and c.useCraft then return "|cff00ccffcraft|r" end
   if st == "done" then return ICON_OK .. " " .. Money(cost) end
@@ -4550,29 +5848,68 @@ function WF:StartAutoBuy()
   WF:ABNextQuery()
 end
 
+-- Ausruestung steht im AH unter Item + Itemlevel; alt = ohne Itemlevel suchen
+function AB.Key(id, alt)
+  local C = C_AuctionHouse
+  local classID = select(6, GetItemInfoInstant(id))
+  if not alt and (classID == 2 or classID == 4) then
+    local lvl = select(4, GetItemInfo(id))
+    if lvl and lvl > 0 then return C.MakeItemKey(id, lvl), true end
+  end
+  return C.MakeItemKey(id), false
+end
+
 function WF:ABNextQuery()
   if AB.state ~= "scan" then return end
-  local C = C_AuctionHouse
-  if C.IsThrottledMessageSystemReady and not C.IsThrottledMessageSystemReady() then
-    C_Timer.After(0.3, function() WF:ABNextQuery() end)
-    return
-  end
   AB.qi = AB.qi + 1
   local id = AB.queue[AB.qi]
   if not id then WF:ABReview() return end
-  AB.waitID = id
+  AB.waitID, AB.tries, AB.altKey = id, 0, false
   local token = {}
   AB.waitToken = token
   local f = ABFrame()
   f.buy:SetText(string.format("Checking the AH... %d/%d", AB.qi, #AB.queue))
-  pcall(C.SendSearchQuery, C.MakeItemKey(id), SortPrice(), false)
+  WF:ABSend()
   -- keine Antwort: als "unbekannt" weiter, nicht als ausverkauft
-  C_Timer.After(6, function()
+  C_Timer.After(10, function()
     if AB.state == "scan" and AB.waitToken == token then
       AB.market[id] = { timeout = true }
       WF:ABNextQuery()
     end
   end)
+end
+
+-- Die Suche wird vom Server ignoriert, solange das Item nicht im Cache ist (wie bei Auctionator)
+function WF:ABSend()
+  if AB.state ~= "scan" then return end
+  local C = C_AuctionHouse
+  local id = AB.waitID
+  local key, gear = AB.Key(id, AB.altKey)
+  AB.gearKey = gear
+  if (C.IsThrottledMessageSystemReady and not C.IsThrottledMessageSystemReady())
+    or (C.GetItemKeyInfo and not C.GetItemKeyInfo(key)) then
+    C_Timer.After(0.2, function() if AB.waitID == id then WF:ABSend() end end)
+    return
+  end
+  pcall(C.SendSearchQuery, key, SortPrice(), false)
+end
+
+-- Manchmal kommt eine leere Antwort, obwohl es Angebote gibt: dann nochmal suchen
+WF.ItemKey = AB.Key
+function WF.ABBusy() return AB.state == "scan" or AB.state == "buying" end
+
+function AB.Retry(id, has, full, qty)
+  local odd = (has == false) or (has and full == false and (qty or 0) == 0)
+  if not odd then return false end
+  if AB.tries < 3 then
+    AB.tries = AB.tries + 1
+    C_Timer.After(0.5, function() if AB.waitID == id then WF:ABSend() end end)
+  else
+    AB.market[id] = { timeout = true }
+    AB.waitToken = nil
+    C_Timer.After(0.1, function() WF:ABNextQuery() end)
+  end
+  return true
 end
 
 function WF:ABOnSearch(event, arg1)
@@ -4581,6 +5918,9 @@ function WF:ABOnSearch(event, arg1)
   local list = {}
   if event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     if arg1 ~= id then return end
+    if AB.Retry(id, C.HasSearchResults and C.HasSearchResults(C.MakeItemKey(id)),
+      C.HasFullCommoditySearchResults and C.HasFullCommoditySearchResults(id),
+      C.GetCommoditySearchResultsQuantity and C.GetCommoditySearchResultsQuantity(id)) then return end
     for i = 1, C.GetNumCommoditySearchResults(id) or 0 do
       local info = C.GetCommoditySearchResultInfo(id, i)
       if info and info.unitPrice and info.quantity then
@@ -4592,11 +5932,20 @@ function WF:ABOnSearch(event, arg1)
     AB.market[id] = { kind = "commodity", list = (#list > 0) and list or nil }
   elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
     if not (arg1 and arg1.itemID == id) then return end
+    if AB.Retry(id, C.HasSearchResults and C.HasSearchResults(arg1),
+      C.HasFullItemSearchResults and C.HasFullItemSearchResults(arg1),
+      C.GetItemSearchResultsQuantity and C.GetItemSearchResultsQuantity(arg1)) then return end
     for i = 1, C.GetNumItemSearchResults(arg1) or 0 do
       local info = C.GetItemSearchResultInfo(arg1, i)
       if info and info.auctionID and info.buyoutAmount and info.buyoutAmount > 0 and not info.containsOwnerItem then
         list[#list + 1] = { auctionID = info.auctionID, price = info.buyoutAmount, qty = info.quantity or 1 }
       end
+    end
+    -- Ausruestung mit Itemlevel nichts gefunden: einmal ohne Itemlevel probieren
+    if #list == 0 and AB.gearKey and not AB.altKey then
+      AB.altKey, AB.tries = true, 0
+      WF:ABSend()
+      return
     end
     table.sort(list, function(a, b) return a.price / a.qty < b.price / b.qty end)
     AB.market[id] = { kind = "item", list = (#list > 0) and list or nil }
@@ -4903,6 +6252,23 @@ function WF:FinishCrateRun()
   if left > 0 then Print(left .. " sealed crate" .. (left == 1 and "" or "s") .. " left. Talk to the quartermaster again to continue.") end
 end
 
+-- Naechste Crate-Quest waehlen. Der Server bietet die Quest fuer die naechste Crate manchmal
+-- erst kurz nach dem neuen Gossip-Fenster an: dann ein paar Mal nachschauen
+function WF:CrateRunNext(tries)
+  local run = WF.crateRun
+  if not run then return end
+  local sel = FindCrateQuest()
+  if sel then sel() return end
+  tries = tries or 0
+  local list = (GossipFrame and GossipFrame:IsShown())
+    or (QuestFrameGreetingPanel and QuestFrameGreetingPanel:IsShown())
+  if tries < 8 and list and CountSealedCrates() > 0 then
+    C_Timer.After(0.5, function()
+      if WF.crateRun == run then WF:CrateRunNext(tries + 1) end
+    end)
+  end
+end
+
 -- Nach jeder Abgabe: weitermachen oder abschliessen
 local function CheckCrateRun()
   local run = WF.crateRun
@@ -4913,8 +6279,11 @@ local function CheckCrateRun()
     if WF.crateRun ~= run or run.token ~= token then return end
     if CountSealedCrates() == 0 then WF:FinishCrateRun() return end
     local open = (GossipFrame and GossipFrame:IsShown()) or (QuestFrame and QuestFrame:IsShown())
-    if not open then WF:FinishCrateRun() end
-    -- sonst weiter warten: GOSSIP_SHOW / QUEST_GREETING setzt fort, Schliessen beendet
+    if not open then WF:FinishCrateRun() return end
+    -- Fenster offen, aber keine Quest gewaehlt: nochmal nach der naechsten Crate schauen
+    if (GossipFrame and GossipFrame:IsShown()) or (QuestFrameGreetingPanel and QuestFrameGreetingPanel:IsShown()) then
+      WF:CrateRunNext()
+    end
   end)
 end
 
@@ -4941,8 +6310,7 @@ end
 -- Wird bei GOSSIP_SHOW / QUEST_GREETING aufgerufen
 function WF:OnQuestNPC()
   if WF.crateRun then
-    local sel = FindCrateQuest()
-    if sel then sel() end
+    WF:CrateRunNext()
     return
   end
   if WritFinderDB.crateAsk == false or WF.crateAsked then return end
@@ -5057,8 +6425,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
       for id in pairs(SEED_HARD) do WritFinderDB.hard[id] = true end
       WritFinderDB.seedVersion = 1
     end
-    local fz = Filter()
-    if fz.zone == "Unbekannt" then fz.zone = "Unknown" end
+    Filter()
   elseif event == "PLAYER_LOGIN" then
     for id = FIRST_WRIT, LAST_WRIT do RequestLoad(id) end
     for _, s in ipairs(SEALED) do RequestLoad(s.id) end
@@ -5130,8 +6497,13 @@ SlashCmdList["WRITFINDER"] = function(msg)
     WritFinderDB.scanTime = nil
     Print("Saved prices cleared.")
     WF:Refresh()
+  elseif msg == "arrow" then
+    if WF.Arrow then WF.Arrow.Toggle() end
+  elseif msg == "debug" then
+    WritFinderDB.debug = not WritFinderDB.debug or nil
+    Print("Debug output: " .. (WritFinderDB.debug and "on" or "off"))
   elseif msg == "help" then
-    Print("/writs = toggle window (tabs Writs and Crates), /writs scan = scan AH (AH must be open), /writs buy = buy the shopping list (AH must be open), /writs map = toggle map icons, /writs minimap = show/hide the minimap button, /writs reset = clear prices")
+    Print("/writs = toggle window (tabs Writs and Crates), /writs scan = scan AH (AH must be open), /writs buy = buy the shopping list (AH must be open), /writs map = toggle map icons, /writs minimap = show/hide the minimap button, /writs reset = clear prices, /writs arrow = show/hide the route arrow, /writs debug = show what AH searches find")
   else
     WF:Toggle()
   end
