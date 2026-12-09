@@ -15,6 +15,7 @@ Addon for WoW Forever (Interface 16001). Finds the cheapest Craftsman's Writs pe
 - **Buy list:** checks the whole shopping list on the AH and shows writs and items side by side with the total. Combos with a sold-out half are skipped. Then one click per purchase (Blizzard doesn't allow more), item before writ. A key can be bound to "Buy next".
 - **Rep calculator:** how many writs or receipts you need for the next tiers and what that costs today.
 - **Shopping List Generator:** pick a goal (next tier or any amount of rep), tiers, turn-in zones and a max price, and WritFinder fills your shopping list with the cheapest writs that get you there.
+- **Party list:** share your shopping list with your group. Changes sync for everyone who accepted; your own list stays separate.
 - **Customization:** sliders in the settings for map and minimap icon size, window size, and route line width and opacity.
 - **Prices:** from a full AH scan (once per 15 min), from every normal AH search, or from Auctionator.
 

@@ -112,9 +112,17 @@ local function ShowTip(self)
   GameTooltip:Show()
 end
 
+-- Farbe nach Richtung: geradeaus gruen, seitlich gold, hinter dir rot (weich ineinander)
+local AHEAD, SIDE, BEHIND = { 0.45, 0.95, 0.55 }, { 1, 0.82, 0.3 }, { 1, 0.45, 0.38 }
+local function DirColor(off)   -- off: 0 = geradeaus, 1 = genau hinter dir
+  local a, b, t
+  if off < 0.5 then a, b, t = AHEAD, SIDE, off * 2 else a, b, t = SIDE, BEHIND, (off - 0.5) * 2 end
+  return a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t
+end
+
 local function Build()
   frame = CreateFrame("Button", "WritFinderArrow", UIParent)
-  frame:SetSize(200, 92)
+  frame:SetSize(180, 74)
   frame:SetFrameStrata("MEDIUM")
   frame:SetClampedToScreen(true)
   frame:SetMovable(true)
@@ -138,30 +146,38 @@ local function Build()
   else frame:SetPoint("TOP", UIParent, "TOP", 0, -140) end
 
   frame.arrow = frame:CreateTexture(nil, "ARTWORK")
-  frame.arrow:SetSize(48, 48)
+  frame.arrow:SetSize(40, 40)
   frame.arrow:SetPoint("TOP", 0, 0)
   frame.arrow:SetTexture(ARROW_TEX)
+  -- Symbol statt Pfeil (Flugmeister, Anleger, angekommen): rund ausgeschnitten
   frame.icon = frame:CreateTexture(nil, "ARTWORK")
-  frame.icon:SetSize(34, 34)
+  frame.icon:SetSize(26, 26)
   frame.icon:SetPoint("CENTER", frame.arrow, "CENTER")
   frame.icon:Hide()
 
-  local function Text(font, size, y)
-    local fs = frame:CreateFontString(nil, "OVERLAY", font)
+  local function Text(size, y)
+    local fs = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     local f = fs:GetFont()
-    if f then fs:SetFont(f, size, "OUTLINE") end
+    if f then fs:SetFont(f, size, "") end
+    fs:SetShadowColor(0, 0, 0, 1)
+    fs:SetShadowOffset(1, -1)
     fs:SetPoint("TOP", frame.arrow, "BOTTOM", 0, y)
-    fs:SetWidth(260)
+    fs:SetWidth(320)
     fs:SetJustifyH("CENTER")
     if fs.SetWordWrap then fs:SetWordWrap(false) end
     return fs
   end
-  frame.title = Text("GameFontNormal", 13, -2)
-  frame.sub = Text("GameFontHighlightSmall", 11, -18)
-  frame.note = Text("GameFontHighlightSmall", 10, -32)
+  frame.title = Text(12, -1)
+  frame.sub = Text(10, -16)
+  frame.sub:SetTextColor(0.78, 0.78, 0.78)
 
-  frame.elapsed = 0
+  -- Drehung weich nachfuehren, Inhalt alle 0,05 s neu
+  frame.elapsed, frame.cur, frame.want = 0, 0, 0
   frame:SetScript("OnUpdate", function(self, dt)
+    dt = dt or 0
+    local diff = (self.want - self.cur + math.pi) % PI2 - math.pi
+    self.cur = (self.cur + diff * math.min(1, dt * 14)) % PI2
+    self.arrow:SetRotation(self.cur)
     self.elapsed = self.elapsed + dt
     if self.elapsed < 0.05 then return end
     self.elapsed = 0
@@ -171,13 +187,29 @@ end
 
 local function ShowIcon(tex)
   frame.arrow:Hide()
-  frame.icon:SetTexture(tex)
+  if frame.icon.tex ~= tex then
+    frame.icon:SetTexture(tex)
+    frame.icon.tex = tex
+    if frame.icon.SetMask and tex ~= ICON_DONE then
+      pcall(frame.icon.SetMask, frame.icon, "Interface\\CharacterFrame\\TempPortraitAlphaMask")
+    end
+  end
   frame.icon:Show()
 end
 
 local function ShowArrow()
   frame.icon:Hide()
   frame.arrow:Show()
+end
+
+-- zweite Zeile: wo, wie weit, wie lange; gekauft fehlt noch -> rot
+local function SubLine(where, d, secs, missing)
+  local parts = {}
+  if where and where ~= "" then parts[#parts + 1] = where end
+  if d then parts[#parts + 1] = "|cffffffff" .. math.floor(d + 0.5) .. " yd|r" end
+  if secs and secs > 60 then parts[#parts + 1] = "~" .. WF.Travel.Clock(secs) end
+  if missing then parts[#parts + 1] = "|cffff6b6bnot bought|r" end
+  return table.concat(parts, "  ·  ")
 end
 
 function A.Update()
@@ -187,18 +219,15 @@ function A.Update()
   local me = T.PlayerPoint()
 
   if UnitOnTaxi and UnitOnTaxi("player") then
-    local title = StopText(st)
     ShowIcon(ICON_TAXI)
-    frame.title:SetText("Flying...")
-    frame.sub:SetText("Then: " .. title)
-    frame.note:SetText("")
+    frame.title:SetText("Flying")
+    frame.sub:SetText("then " .. (StopText(st)))
     return
   end
   if not me then
     frame.arrow:Hide(); frame.icon:Hide()
-    frame.title:SetText(StopText(st))
-    frame.sub:SetText("|cff999999no position here|r")
-    frame.note:SetText("")
+    frame.title:SetText((StopText(st)))
+    frame.sub:SetText("no position here")
     return
   end
 
@@ -214,44 +243,35 @@ function A.Update()
   local goal = step.goal
   local d = Dist(me, goal)
   frame.title:SetText(step.title or "")
-  local where = step.sub or ""
+  frame.title:SetTextColor(1, 0.82, 0)
   if step.final and d and d <= ARRIVED then
     ShowIcon(ICON_DONE)
-    frame.title:SetText("You're there: " .. (step.title or ""))
-    frame.sub:SetText(where)
+    frame.title:SetTextColor(0.45, 0.95, 0.55)
+    frame.sub:SetText(SubLine(step.sub, nil, nil, step.missing))
   elseif not step.final and d and d <= AT_HUB then
     ShowIcon(step.icon or ICON_TAXI)
-    frame.sub:SetText(where .. " |cff00ff00(here)|r")
+    frame.sub:SetText(SubLine((step.sub or "") .. "  |cff73f28c(here)|r", nil, nil, step.missing))
   elseif d then
     ShowArrow()
     -- Richtung: Welt-x zeigt nach Norden, Welt-y nach Westen; Blickrichtung 0 = Norden, gegen den Uhrzeigersinn
     local facing = GetPlayerFacing and GetPlayerFacing()
     if facing then
-      local ang = math.atan2(goal.y - me.y, goal.x - me.x) - facing
-      ang = ang % PI2
-      frame.arrow:SetRotation(ang)
-      -- gruen geradeaus, gelb seitlich, rot hinter dir
+      local ang = (math.atan2(goal.y - me.y, goal.x - me.x) - facing) % PI2
+      frame.want = ang
       local off = math.abs(ang > math.pi and ang - PI2 or ang) / math.pi
-      local r = math.min(1, off * 2)
-      local g = math.min(1, 2 - off * 2)
-      frame.arrow:SetVertexColor(r, g, 0.15)
+      frame.arrow:SetVertexColor(DirColor(off))
       frame.arrow:SetAlpha(1)
     else
-      frame.arrow:SetRotation(0)
-      frame.arrow:SetAlpha(0.4)
+      frame.want = 0
+      frame.arrow:SetVertexColor(0.8, 0.8, 0.8)
+      frame.arrow:SetAlpha(0.5)
     end
-    frame.sub:SetText(where .. "  |cffffffff" .. math.floor(d + 0.5) .. " yd|r")
+    frame.sub:SetText(SubLine(step.sub, d, step.secs, step.missing))
   else
     -- Ziel auf einem anderen Kontinent und kein Weg dorthin
     ShowIcon(ICON_SHIP)
-    frame.sub:SetText(where .. "  |cffff8060(other continent)|r")
+    frame.sub:SetText(SubLine((step.sub or "") .. "  |cffff8060(other continent)|r", nil, nil, step.missing))
   end
-  local note = ""
-  if step.missing then note = "|cffff6060not everything bought yet|r" end
-  if step.secs and step.secs > 60 then
-    note = (note ~= "" and (note .. "   ") or "") .. "|cffaaaaaaabout " .. T.Clock(step.secs) .. " to the stop|r"
-  end
-  frame.note:SetText(note)
 end
 
 -- An oder aus, je nach Einstellung und Route; jede Sekunde nachsehen
@@ -259,7 +279,11 @@ function A.Check()
   local want = Enabled() and FirstStop() and not (IsInInstance and IsInInstance())
   if want then
     if not frame then Build() end
-    if not frame:IsShown() then step, lastStop = nil, nil; frame:Show() end
+    if not frame:IsShown() then
+      step, lastStop = nil, nil
+      frame:Show()
+      if UIFrameFadeIn then pcall(UIFrameFadeIn, frame, 0.25, 0, 1) end
+    end
   elseif frame and frame:IsShown() then
     frame:Hide()
   end

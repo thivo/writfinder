@@ -16,6 +16,7 @@ local SEALED = {
   { id = 262890, tier = "A" },
 }
 local FIRST_WRIT, LAST_WRIT = 264012, 264160
+WF.WRIT_RANGE = { FIRST_WRIT, LAST_WRIT }
 
 local function TierOf(id)
   if id >= 264012 and id <= 264055 then return "J" end
@@ -831,10 +832,28 @@ function WF:WritTotal(id)
   if wp and ip then return wp + ip * qty, (craft and craft.total and ip * qty == craft.total) and craft or nil end
 end
 
--- Einkaufsliste
-function WF:InShop(id) return WritFinderDB.shop[id] and true or false end
+-- Einkaufsliste: die eigene (WritFinderDB.shop) oder die Party-Liste (Sync.lua), je nach Auswahl
+function WF.ShopList()
+  local p = WritFinderDB.party
+  if WritFinderDB.shopMode == "party" and p and p.ids then return p.ids end
+  return WritFinderDB.shop
+end
+function WF.ShopIsParty() return WF.ShopList() ~= WritFinderDB.shop end
+WF.IsDoneToday = IsDoneToday
+function WF:InShop(id) return WF.ShopList()[id] and true or false end
 function WF:SetShop(id, on)
-  WritFinderDB.shop[id] = on and true or nil
+  local list = WF.ShopList()
+  local v = on and true or nil
+  if list[id] == v then return end
+  -- Party-Liste: Sync.lua aendert und schickt die Aenderung an die Gruppe
+  if list ~= WritFinderDB.shop and WF.Sync then WF.Sync.Set(id, v) return end
+  list[id] = v
+end
+function WF:ClearShop()
+  local list = WF.ShopList()
+  if next(list) == nil then return end
+  if list ~= WritFinderDB.shop and WF.Sync then WF.Sync.Clear() return end
+  wipe(list)
 end
 -- Gekauft = Writ und verlangtes Item (in der noetigen Menge) liegen in Taschen oder Bank
 function WF:IsBought(id)
@@ -1374,6 +1393,7 @@ end
 local function OrderStops(stops)
   -- mit Fluegen und Schiffen: nach Reisezeit (Travel.lua)
   WF.routeTotal, WF.routeCost = nil, nil
+  if #stops == 0 then return stops end
   if WF.Travel and WF.Travel.Enabled() then
     local ok, route = pcall(WF.Travel.OrderStops, stops)
     if ok and route then WF.routeTotal, WF.routeCost = WF.Travel.total, WF.Travel.totalCost; return route end
@@ -1765,7 +1785,7 @@ function WF:UpdatePins()
   -- 3) Einkaufsliste: immer, solange die Route eingeschaltet ist
   local shopIds = {}
   if WritFinderDB.shopRoute then
-    for id in pairs(WritFinderDB.shop) do
+    for id in pairs(WF.ShopList()) do
       if not IsDoneToday(id) and TargetName(id) then
         shopIds[id] = true
         if not wanted[id] then
@@ -1988,8 +2008,8 @@ function WF:OnQuestTurnedIn(questID)
   WF.pendingWrit = nil
   if not id then return end
   SetDoneToday(id, true)
-  if WF:InShop(id) then
-    WF:SetShop(id, nil)
+  if WritFinderDB.shop[id] then
+    WritFinderDB.shop[id] = nil
     Print((TargetName(id) or "Writ") .. " removed from your shopping list.")
   end
   WF:UpdatePins()
@@ -3240,7 +3260,7 @@ function WF:CreateUI()
   end
 
   local priceBtn = CreateFrame("Button", nil, wpf, "UIPanelButtonTemplate")
-  priceBtn:SetSize(150, 22)
+  priceBtn:SetSize(150, 20)
   local pfs = priceBtn:GetFontString()
   if pfs then
     pfs:SetWidth(138)
@@ -3261,7 +3281,7 @@ function WF:CreateUI()
   priceBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
   wp.priceBtn = priceBtn
 
-  local zoneBtn = WF.ZoneButton(wpf, 22, function() return Filter().zones end, function(self) WF:ToggleZoneMenu(self) end)
+  local zoneBtn = WF.ZoneButton(wpf, 20, function() return Filter().zones end, function(self) WF:ToggleZoneMenu(self) end)
   zoneBtn:SetPoint("RIGHT", priceBtn, "LEFT", -6, 0)
   wp.zoneBtn = zoneBtn
 
@@ -3664,6 +3684,7 @@ local HELP_TEXT = table.concat({
   "On the map, listed writs show a bag on their badge until you have both the writ and the item, then a green check. A yellow line links them in a short route starting near you, with numbers for the order.",
   "'Buy list' (auction house open) checks every writ and item on your list and shows them in a popup: writ on the left, item on the right, with the total. Combos where one half is sold out are skipped and taken off the list. After 'Buy', every purchase needs one click (Blizzard does not allow more), commodities two: buy, then confirm. The item is bought before its writ, so you never end up with a writ whose item is gone. If a price went up, you are asked first. You can bind a key to 'Buy next' under Key Bindings > AddOns > WritFinder. Bought things go to your mailbox and count as 'have' right away.",
   "The route and its badges stay on the map even when this window is closed ('Route on map'). 'Show route' turns the route on and opens the world map. Turned-in writs leave the list automatically.",
+  "Party list: 'Share with party' (Shopping tab, top bar) offers a copy of your list to your group. Whoever accepts gets it as their party list, and every change to it is synced with everyone in it. Your own list ('My list') is never touched; switch between the two with the buttons next to it. The copy button next to them copies one list into the other, in either direction; it only adds writs, nothing is removed. Route, map, arrow, Buy list and the bag icons always use the list that is selected. You can also start and edit a party list without a group (click 'Party list'); changes made while you are not in a group are sent when you join one. 'Leave' stops syncing.",
   "With 'Flight paths' and 'Boats, zeppelins, tram' (top of the Shopping tab) the route is ordered by travel time instead of distance: it flies between the flight paths this character has learned and takes boats, zeppelins and the Deeprun Tram where that is faster. On the map, yellow is walking or riding, blue is a flight and dashed is a boat, zeppelin or tram. Flight masters and docks on the route have their own icons; hover one to see what to do there. In the list, a flight or ship icon before the zone means you fly or sail there; the row's tooltip says how and about how long it takes. Times are estimates: walking and riding use straight lines, so mountains and detours are not counted. WritFinder learns your flight paths when you open a flight master's map.",
   "The arrow (Shopping tab, or /writs arrow) points to the next place on your route and says what to do there: walk to a flight master and fly on, take a boat or zeppelin, or turn in. Green means straight ahead, red means behind you. On the world map a line leads from you to the first stop. Drag the arrow to move it, right-click it to hide it.",
   " ",
@@ -3811,8 +3832,8 @@ function WF:CreateHelpPanel(hp)
 end
 
 -- Karte: dunkler Rahmen im Tooltip-Stil (wie die Rufbalken im Spiel)
-function WF.MakeCard(parent, alpha)
-  local c = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+function WF.MakeCard(parent, alpha, name)
+  local c = CreateFrame("Frame", name, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
   if c.SetBackdrop then
     c:SetBackdrop({
       bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
@@ -4021,7 +4042,7 @@ function WF:PlanBuild(need)
   local p = WF:PlanSettings()
   local res = { picks = {}, rep = 0, cost = 0, kept = 0 }
   if p.keep then
-    for id in pairs(WritFinderDB.shop) do
+    for id in pairs(WF.ShopList()) do
       local t = TierOf(id)
       if t and not IsDoneToday(id) then
         res.rep = res.rep + REP[t]
@@ -4335,7 +4356,7 @@ function WF:PlanCreate()
   local pb = frame and frame.rp and frame.rp.plan
   local res = pb and pb.result
   if not res or #res.picks == 0 then return end
-  if not WF:PlanSettings().keep then wipe(WritFinderDB.shop) end
+  if not WF:PlanSettings().keep then WF:ClearShop() end
   for _, r in ipairs(res.picks) do WF:SetShop(r.id, true) end
   Print(string.format("Shopping list: %d writs for +%d rep, about %s.", #res.picks + res.kept, res.rep, Money(res.cost)))
   WF:UpdatePins()
@@ -4815,7 +4836,7 @@ local SCOLS = {
 
 function WF:ShopRows()
   local list = {}
-  for id in pairs(WritFinderDB.shop) do
+  for id in pairs(WF.ShopList()) do
     local target = TargetName(id)
     local tier = TierOf(id)
     if target and tier then
@@ -4964,93 +4985,88 @@ end
 function WF:CreateShopPanel(sp)
   local ROW = WF.BAR_ROW
   local Place, Tip = WF.BarPlace, WF.BarTip
-
-  -- Filterleiste: Route-Optionen, rechts "Show route"
   local bar = WF.FilterBar(sp)
-  WF.BarName(bar, 1, "Route")
+  local function Btn(text, w, onClick)
+    local b = CreateFrame("Button", nil, bar, "UIPanelButtonTemplate")
+    b:SetSize(w, 20)
+    b:SetText(text)
+    b:SetScript("OnClick", onClick)
+    b:SetMotionScriptsWhileDisabled(true)
+    return b
+  end
+
+  -- Zeile 1: welche Liste (Sync.lua), rechts Kaufen und Leeren
+  WF.BarName(bar, 1, "List")
+  local clear = Btn("Clear list", 80, function()
+    WF:ClearShop()
+    WF:UpdatePins()
+    WF:Refresh()
+  end)
+  clear:SetPoint("RIGHT", bar, "TOPRIGHT", -8, ROW[1])
+  Tip(clear, "Clear list", "Removes every writ from the selected list. For the party list this clears it for the whole group.")
+  local upd = Btn("Show in AH", 90, function() WF:RefreshShopPrices() end)
+  upd:SetPoint("RIGHT", clear, "LEFT", -4, 0)
+  Tip(upd, "Show in AH", "Searches the list on the auction house and updates its prices.")
+  sp.updBtn = upd
+  local buy = Btn("Buy list", 76, function() WF:StartAutoBuy() end)
+  buy:SetPoint("RIGHT", upd, "LEFT", -4, 0)
+  Tip(buy, "Buy list", "Checks every writ and item on the AH and shows what it would cost. Writs whose item (or the writ itself) is sold out are skipped. Then one click per purchase.")
+  sp.buyBtn = buy
+
+  -- Zeile 2: Route
+  WF.BarName(bar, 2, "Route")
   local function travelChanged() WF:UpdatePins(); WF:Refresh() end
-  local routeCb = Place(bar, 1, NewCheck(bar, "Route on map", WritFinderDB.shopRoute, function(on)
+  local routeCb = Place(bar, 2, NewCheck(bar, "Route on map", WritFinderDB.shopRoute, function(on)
     WritFinderDB.shopRoute = on
     WF:UpdatePins()
   end))
   Tip(routeCb, "Route on map", "Draws the shopping list on the world map as one route, with numbered stops. It stays there when this window is closed.")
   sp.routeCb = routeCb
-  sp.flyCb = Place(bar, 1, NewCheck(bar, "Flight paths", true, function(on) WritFinderDB.travelFly = on; travelChanged() end), routeCb)
+  sp.flyCb = Place(bar, 2, NewCheck(bar, "Flight paths", true, function(on) WritFinderDB.travelFly = on; travelChanged() end), routeCb)
   Tip(sp.flyCb, "Flight paths", "The route counts in flights between the flight paths this character has learned. WritFinder learns them when you open a flight master's map.")
-  sp.boatCb = Place(bar, 1, NewCheck(bar, "Boats, zeppelins, tram", true, function(on) WritFinderDB.travelBoat = on; travelChanged() end), sp.flyCb)
+  sp.boatCb = Place(bar, 2, NewCheck(bar, "Boats, zeppelins, tram", true, function(on) WritFinderDB.travelBoat = on; travelChanged() end), sp.flyCb)
   Tip(sp.boatCb, "Boats, zeppelins, tram", "The route may take a boat, a zeppelin or the Deeprun Tram, with a few minutes for waiting.")
-  sp.arrowCb = Place(bar, 1, NewCheck(bar, "Arrow", true, function(on)
+  sp.arrowCb = Place(bar, 2, NewCheck(bar, "Arrow", true, function(on)
     WritFinderDB.arrow = on
     if WF.Arrow then WF.Arrow.Check() end
   end), sp.boatCb)
   Tip(sp.arrowCb, "Arrow", "A small arrow on your screen that points to the next place on the route and says what to do there: walk to a flight master, fly, take a boat or turn in. Drag it to move it, right-click it to hide it.")
 
-  local show = CreateFrame("Button", nil, bar, "UIPanelButtonTemplate")
-  show:SetSize(120, 22)
-  show:SetPoint("RIGHT", bar, "TOPRIGHT", -8, ROW[1])
-  show:SetText("Show route")
-  show:SetScript("OnClick", function() WF:ShowRoute() end)
-  show:SetMotionScriptsWhileDisabled(true)
+  local show = Btn("Show route", 96, function() WF:ShowRoute() end)
+  show:SetPoint("RIGHT", bar, "TOPRIGHT", -8, ROW[2])
   Tip(show, "Show route", "Turns the route on and opens the world map.")
   sp.routeBtn = show
 
-  -- zweite Zeile: Flugkosten unter "Flight paths", rechts die Zeit
-  sp.flyCost = NewLabel(bar, "GameFontHighlightSmall")
-  sp.flyCost:SetPoint("LEFT", sp.flyCb, "LEFT", 4, ROW[2] - ROW[1])
-  sp.flyCost:SetWidth(300)
-  sp.flyCost:SetJustifyH("LEFT")
-  if sp.flyCost.SetWordWrap then sp.flyCost:SetWordWrap(false) end
-  sp.travelInfo = NewLabel(bar, "GameFontHighlightSmall")
-  sp.travelInfo:SetPoint("RIGHT", bar, "TOPRIGHT", -10, ROW[2])
-  sp.travelInfo:SetWidth(340)
-  sp.travelInfo:SetJustifyH("RIGHT")
-  if sp.travelInfo.SetWordWrap then sp.travelInfo:SetWordWrap(false) end
+  -- kurz: Zeit und Flugkosten, Einzelheiten im Tooltip
+  local ri = CreateFrame("Frame", nil, bar)
+  ri:SetSize(240, 18)
+  ri:SetPoint("RIGHT", show, "LEFT", -10, 0)
+  ri:EnableMouse(true)
+  ri.text = NewLabel(ri, "GameFontHighlightSmall")
+  ri.text:SetPoint("RIGHT")
+  ri.text:SetWidth(240)
+  ri.text:SetJustifyH("RIGHT")
+  if ri.text.SetWordWrap then ri.text:SetWordWrap(false) end
+  Tip(ri, "Route", function() return ri.tip end)
+  sp.routeInfo = ri
 
-  -- unten: Zusammenfassung und Knoepfe
+  -- unten: Zusammenfassung, rechts der Hinweis auf alte Preise
   sp.summary = NewLabel(sp, "GameFontHighlight")
   sp.summary:SetPoint("BOTTOMLEFT", 16, 16)
-  sp.summary:SetWidth(480)
+  sp.summary:SetWidth(470)
   sp.summary:SetJustifyH("LEFT")
   if sp.summary.SetWordWrap then sp.summary:SetWordWrap(false) end
-
-  local clear = CreateFrame("Button", nil, sp, "UIPanelButtonTemplate")
-  clear:SetSize(100, 22)
-  clear:SetPoint("BOTTOMRIGHT", -16, 10)
-  clear:SetText("Clear list")
-  clear:SetScript("OnClick", function()
-    wipe(WritFinderDB.shop)
-    WF:UpdatePins()
-    WF:Refresh()
-  end)
-
-  local upd = CreateFrame("Button", nil, sp, "UIPanelButtonTemplate")
-  upd:SetSize(110, 22)
-  upd:SetPoint("RIGHT", clear, "LEFT", -6, 0)
-  upd:SetText("Show in AH")
-  upd:SetScript("OnClick", function() WF:RefreshShopPrices() end)
-  sp.updBtn = upd
-
-  local buy = CreateFrame("Button", nil, sp, "UIPanelButtonTemplate")
-  buy:SetSize(90, 22)
-  buy:SetPoint("RIGHT", upd, "LEFT", -6, 0)
-  buy:SetText("Buy list")
-  buy:SetScript("OnClick", function() WF:StartAutoBuy() end)
-  buy:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:SetText("Buy list", 1, 1, 1)
-    GameTooltip:AddLine("Checks every writ and item on the AH and shows what it would cost. Writs whose item (or the writ itself) is sold out are skipped. Then one click per purchase.", nil, nil, nil, true)
-    GameTooltip:Show()
-  end)
-  buy:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  sp.buyBtn = buy
 
   local h = MakeHeader(sp, SCOLS)
   h:SetPoint("TOPLEFT", 14, -68)
   sp.header = h
   sp.list = MakeList(sp, "WritFinderShopScroll")
-  sp.listBottom = 60
   sp.list.footer:ClearAllPoints()
-  sp.list.footer:SetPoint("BOTTOMLEFT", 16, 42)
+  sp.list.footer:SetPoint("BOTTOMRIGHT", -16, 17)
+  sp.list.footer:SetWidth(340)
+  sp.list.footer:SetJustifyH("RIGHT")
+  if sp.list.footer.SetWordWrap then sp.list.footer:SetWordWrap(false) end
+  if WF.Sync then WF.Sync.BuildUI(sp) end
 end
 
 -- Route einschalten und die Weltkarte oeffnen
@@ -5086,24 +5102,39 @@ function WF:RefreshShop()
   sp.flyCb:SetChecked(WritFinderDB.travelFly ~= false)
   sp.boatCb:SetChecked(WritFinderDB.travelBoat ~= false)
   sp.arrowCb:SetChecked(WritFinderDB.arrow ~= false)
-  local info = ""
-  if TV and WritFinderDB.shopRoute and WF.routeTotal and WF.routeTotal > 0 then
-    info = "Route: about " .. TV.Clock(WF.routeTotal) .. "  |cff777777(straight lines, mountains not counted)|r"
-  end
-  sp.travelInfo:SetText(info)
-  -- Flugkosten unter "Flight paths"
-  local fc = ""
-  if TV and TV.UseFlights() and not TV.HasLearned() then
-    fc = "|cffff8060Open a flight master's map once to use your flight paths.|r"
-  elseif TV and TV.UseFlights() and WritFinderDB.shopRoute and WF.routeTotal then
-    fc = (WF.routeCost and WF.routeCost > 0) and ("Flights on this route: about " .. Money(WF.routeCost))
-      or "|cff999999No flights on this route.|r"
-  end
-  sp.flyCost:SetText(fc)
   sp.updBtn:SetEnabled(WF.ahOpen and true or false)
   sp.buyBtn:SetEnabled(WF.ahOpen and true or false)
   local data = WF:ShopRows()
   sp.routeBtn:SetEnabled(#data > 0)
+  local anyOpen = false
+  for _, r in ipairs(data) do if not r.done then anyOpen = true break end end
+
+  -- Route kurz: Zeit und Flugkosten (nur mit offenen Writs, sonst stuende die alte Route da)
+  local info, tip = "", nil
+  local noFlights = TV and TV.UseFlights() and not TV.HasLearned()
+  if TV and WritFinderDB.shopRoute and anyOpen and WF.routeTotal and WF.routeTotal > 0 then
+    local parts = { "~" .. TV.Clock(WF.routeTotal) }
+    local lines = { "About " .. TV.Clock(WF.routeTotal) .. ". Walking and riding use straight lines, so mountains and detours are not counted." }
+    if noFlights then
+      parts[#parts + 1] = "|cffff8060learn flight paths|r"
+      lines[#lines + 1] = "|cffff8060Open a flight master's map once so WritFinder knows your flight paths.|r"
+    elseif TV.UseFlights() then
+      if WF.routeCost and WF.routeCost > 0 then
+        parts[#parts + 1] = "flights " .. Money(WF.routeCost)
+        lines[#lines + 1] = "Flights on this route: about " .. Money(WF.routeCost)
+      else
+        lines[#lines + 1] = "No flights on this route."
+      end
+    end
+    info = table.concat(parts, "  ·  ") .. (noFlights and "" or "  |cff777777(no mountains)|r")
+    tip = table.concat(lines, "\n")
+  elseif noFlights then
+    info = "|cffff8060learn flight paths|r"
+    tip = "Open a flight master's map once so WritFinder knows your flight paths."
+  end
+  sp.routeInfo.text:SetText(info)
+  sp.routeInfo.tip = tip
+  sp.routeInfo:SetShown(info ~= "")
   local list = sp.list
   for i, r in ipairs(data) do
     local row = list.rows[i]
@@ -5131,7 +5162,7 @@ function WF:RefreshShop()
     end
   end
   if #data == 0 then
-    sp.summary:SetText("Your shopping list is empty.")
+    sp.summary:SetText(WF.ShopIsParty() and "The party list is empty." or "Your shopping list is empty.")
     list.empty:SetText("Add writs with the bag icon in the Writs tab, or left-click a badge on the map in plan mode.")
     list.empty:Show()
   else
@@ -5139,14 +5170,15 @@ function WF:RefreshShop()
       (unknown and " |cffff6060+ items not on AH|r" or "") .. "   rep: |cffffd100+" .. rep .. "|r")
     list.empty:Hide()
   end
-  list.footer:SetText(stale and "|cffff9933Some prices are older than 30 minutes. Click 'Show in AH' at the auction house for current prices.|r" or "")
-  WF:SetStatus("Shopping list")
+  list.footer:SetText(stale and "|cffff9933Some prices are over 30 min old: 'Show in AH' updates them.|r" or "")
+  if WF.Sync then pcall(WF.Sync.UpdateUI) end
+  WF:SetStatus(WF.ShopIsParty() and "Party shopping list" or "Shopping list")
 end
 
 function WF:UpdateShopTab()
   if not frame or not frame.tabs or not frame.tabs.shop then return end
   local n = 0
-  for id in pairs(WritFinderDB.shop) do if not IsDoneToday(id) then n = n + 1 end end
+  for id in pairs(WF.ShopList()) do if not IsDoneToday(id) then n = n + 1 end end
   frame.tabs.shop:SetText(TabText("shop", n > 0 and (" (" .. n .. ")") or ""))
   -- Item-Icons koennen erst nach dem Laden kommen: Tabs auffrischen
   for _, key in ipairs({ "writs", "crates", "rep" }) do
@@ -5181,7 +5213,7 @@ function WF:SetupMinimap()
     OnTooltipShow = function(tt)
       tt:AddLine("WritFinder")
       local open, ready = 0, 0
-      for id in pairs(WritFinderDB.shop) do
+      for id in pairs(WF.ShopList()) do
         if not IsDoneToday(id) then
           open = open + 1
           if WF:IsBought(id) then ready = ready + 1 end
@@ -6459,7 +6491,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
   elseif event == "MERCHANT_SHOW" then
     pcall(WF.LearnMerchant, WF)
   elseif event == "ZONE_CHANGED_NEW_AREA" then
-    if next(WritFinderDB.shop) then WF:UpdatePins() end
+    if next(WF.ShopList()) then WF:UpdatePins() end
   elseif event == "QUEST_TURNED_IN" then
     pcall(WF.OnQuestTurnedIn, WF, arg1)
     pcall(WF.OnCrateTurnedIn, WF)
