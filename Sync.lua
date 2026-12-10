@@ -616,7 +616,7 @@ function S.UpdateUI()
   local function open(set)
     local n = 0
     for id in pairs(set or {}) do
-      if not (WF.IsDoneToday and WF.IsDoneToday(id)) then n = n + 1 end
+      if not (WF.IsDone and WF.IsDone(id)) then n = n + 1 end
     end
     return n
   end

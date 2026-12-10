@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.3
+
+- Now fully adjusted to the December 8 hotfix: writs give 175 / 225 / 300 rep, each writ only once per character, Expert from level 20, Artisan from 35.
+- Completed writs are detected and hidden (tick "show completed" to see them). The daily reset timer is gone.
+- "Writs done" counter at the top; click it for the list of done and open writs.
+- Rep tab and generator count the one-time quests Shipping Label, You're Hired! and Special Deliveries.
+- Optional: subtract quest gold from writ prices (settings).
+
 ## v1.6.2
 
 - Party list: share your shopping list with your group and keep it synced. Your own list stays separate; copy between the two with one click.

@@ -7,7 +7,10 @@ local ADDON_NAME, NS = ...
 local WF = {}
 _G.WritFinder = WF
 
-local REP = { J = 75, E = 125, A = 200 }
+-- Seit dem Hotfix vom 8. Dezember 2026: mehr Ruf, jeder Writ nur einmal pro Charakter, Expert ab 20, Artisan ab 35
+local REP = { J = 175, E = 225, A = 300 }
+WF.TIER_LEVEL = { E = 20, A = 35 }
+WF.QUEST_GOLD = { J = 10000, E = 25000, A = 60000 } -- hoechstens so viel Gold gibt die Writ-Quest
 local TIER_NAME = { J = "Journeyman", E = "Expert", A = "Artisan" }
 local TIER_COLOR = { J = "|cff1eff00", E = "|cff0070dd", A = "|cffa335ee" }
 local SEALED = {
@@ -255,6 +258,7 @@ end
 
 local function Money(c)
   if not c then return "|cff888888-|r" end
+  if c <= -0.5 then return "-" .. Money(-c) end
   c = math.floor(c + 0.5)
   local g = math.floor(c / 10000)
   local s = math.floor((c % 10000) / 100)
@@ -564,34 +568,6 @@ local function SetHard(id, on)
   WritFinderDB.hard[id] = on and true or nil
 end
 
--- Heute schon abgegeben? (zaehlt erst nach dem taeglichen Reset wieder)
-local function NextReset()
-  local secs
-  if C_DateAndTime and C_DateAndTime.GetSecondsUntilDailyReset then
-    local ok, v = pcall(C_DateAndTime.GetSecondsUntilDailyReset)
-    if ok then secs = v end
-  end
-  if not secs and GetQuestResetTime then
-    local ok, v = pcall(GetQuestResetTime)
-    if ok then secs = v end
-  end
-  if type(secs) == "number" and secs > 0 and secs <= 90000 then return time() + secs end
-  local now = time()
-  return now - (now % 86400) + 86400 -- Ersatz: naechste Mitternacht UTC
-end
-
-local function IsDoneToday(id)
-  local e = WritFinderDB.done and WritFinderDB.done[id]
-  if not e then return false end
-  if time() < e then return true end
-  WritFinderDB.done[id] = nil
-  return false
-end
-
-local function SetDoneToday(id, on)
-  WritFinderDB.done[id] = on and NextReset() or nil
-end
-
 ------------------------------------------------------------------------
 -- Use my crafting: Rezepte aus dem Berufsfenster lernen, Herstellkosten
 ------------------------------------------------------------------------
@@ -613,6 +589,30 @@ local function CharKey()
   local r = GetRealmName and GetRealmName() or "?"
   return (n or "?") .. "-" .. (r or "?")
 end
+WF.CharKey = CharKey
+
+-- Erledigt? Jeder Writ ist eine einmalige Quest (Quest-ID = Writ-ID - 169800), das weiss der Server.
+-- Dazu kommen Writs, die gerade abgegeben (Server noch nicht aktuell) oder von Hand markiert wurden.
+WF.WRIT_QUEST = 169800
+function WF.QuestDone(qid)
+  local f = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted) or IsQuestFlaggedCompleted
+  if not f or not qid then return false end
+  local ok, v = pcall(f, qid)
+  return (ok and v) and true or false
+end
+function WF.MyDone()
+  local k = CharKey()
+  if k:find("?", 1, true) then return {} end
+  local all = WritFinderDB.doneBy
+  if not all then all = {}; WritFinderDB.doneBy = all end
+  if not all[k] then all[k] = {} end
+  return all[k]
+end
+local function IsDone(id)
+  if WF.MyDone()[id] then return true end
+  return WF.QuestDone(id - WF.WRIT_QUEST)
+end
+local function SetDone(id, on) WF.MyDone()[id] = on and true or nil end
 
 local function MyRecipes()
   local all = WritFinderDB.recipes
@@ -839,7 +839,20 @@ function WF.ShopList()
   return WritFinderDB.shop
 end
 function WF.ShopIsParty() return WF.ShopList() ~= WritFinderDB.shop end
-WF.IsDoneToday = IsDoneToday
+WF.IsDone = IsDone
+-- Wie viele Writs dieser Charakter schon abgegeben hat (gesamt und je Stufe)
+function WF.DoneCount()
+  local n, all, per = 0, 0, { J = { 0, 0 }, E = { 0, 0 }, A = { 0, 0 } }
+  for id = FIRST_WRIT, LAST_WRIT do
+    local t = TierOf(id)
+    if t and TargetName(id) then
+      all = all + 1
+      per[t][2] = per[t][2] + 1
+      if IsDone(id) then n = n + 1; per[t][1] = per[t][1] + 1 end
+    end
+  end
+  return n, all, per
+end
 function WF:InShop(id) return WF.ShopList()[id] and true or false end
 function WF:SetShop(id, on)
   local list = WF.ShopList()
@@ -864,12 +877,6 @@ function WF:IsBought(id)
   return Count(itemID) >= (QTY[id] or 1)
 end
 
-local function ResetInText(id)
-  local e = WritFinderDB.done and WritFinderDB.done[id]
-  if not e then return "" end
-  local left = math.max(0, e - time())
-  return string.format("%dh %02dm", math.floor(left / 3600), math.floor((left % 3600) / 60))
-end
 
 ------------------------------------------------------------------------
 -- Berechnung
@@ -914,12 +921,18 @@ function WF:Compute(ignoreZone)
   local f = Filter()
   local rows, missing, hidden = {}, {}, 0
   local check = not PF.off and PF.Check and PF.Check(f)
-  local priceHidden = 0
+  local priceHidden, doneHidden, lowTiers = 0, 0, {}
+  local level = UnitLevel and UnitLevel("player") or 60
+  local gold = WritFinderDB.questGold and WF.QUEST_GOLD or {}
   for id = FIRST_WRIT, LAST_WRIT do
     local tier = TierOf(id)
-    if tier and f[tier] then
-      local target = TargetName(id)
-      if target then
+    local target = tier and f[tier] and TargetName(id)
+    if target and level < (WF.TIER_LEVEL[tier] or 0) then
+      lowTiers[tier] = true
+    elseif target and not f.showDone and IsDone(id) then
+      if ignoreZone or next(f.zones) == nil or f.zones[Loc(id).zone or UNKNOWN_ZONE] then doneHidden = doneHidden + 1 end
+    elseif target then
+      do
         local loc = Loc(id)
         if ignoreZone or next(f.zones) == nil or f.zones[loc.zone or UNKNOWN_ZONE] then
           local qty = QTY[id] or 1
@@ -942,13 +955,14 @@ function WF:Compute(ignoreZone)
                 crafted = (craft and craft.total and itemPrice and math.abs(itemPrice * qty - craft.total) < 0.5) and true or false,
                 haveWrit = haveWrit, haveItem = haveItem,
                 prof = k and k[2] or "?", loc = loc, zone = loc.zone, hard = IsHard(id),
-                done = IsDoneToday(id), shop = WF:InShop(id),
+                done = IsDone(id), shop = WF:InShop(id), gold = gold[tier],
               }
               if itemPrice then
                 row.total = writPrice + itemPrice * qty
-                row.perRep = row.total / REP[tier]
+                row.net = row.total - (row.gold or 0)
+                row.perRep = row.net / REP[tier]
               else
-                row.writPerRep = writPrice / REP[tier]
+                row.writPerRep = (writPrice - (row.gold or 0)) / REP[tier]
               end
               if check and not check(row) then
                 priceHidden = priceHidden + 1
@@ -971,7 +985,7 @@ function WF:Compute(ignoreZone)
     if a.done ~= b.done then return not a.done end
     return a.writPerRep < b.writPerRep
   end)
-  return rows, missing, hidden, priceHidden
+  return rows, missing, hidden, priceHidden, doneHidden, lowTiers
 end
 
 local function ZoneList()
@@ -1134,7 +1148,7 @@ end
 
 -- Rechte Spalte im Kontextmenue: Preis plus kurze Einordnung, oder Status
 local function WritMenuRight(w, rankList)
-  if w.done then return "|cff00ff00turned in today|r" end
+  if w.done then return "|cff00ff00completed|r" end
   local parts = {}
   if w.shop and w.bought then parts[#parts + 1] = "|cff00ff00ready|r"
   elseif w.carried then parts[#parts + 1] = "|cff00ff00carried|r"
@@ -1154,7 +1168,7 @@ local function PinTooltip(pin)
   GameTooltip:AddLine(LocText(g.loc), 1, 1, 1)
   for _, w in ipairs(g.writs) do
     local right
-    if w.done then right = "|cff00ff00turned in today|r"
+    if w.done then right = "|cff00ff00completed|r"
     elseif w.shop and w.bought then right = "|cff00ff00ready|r"
     elseif w.shop then right = "|cffffd100to buy|r"
     elseif w.carried then right = "|cff00ff00carried|r"
@@ -1318,7 +1332,7 @@ local function StylePin(p, g, big)
   for _, w in ipairs(g.writs) do if w.done then doneN = doneN + 1 end end
   local frac = (total > 0) and (doneN / total) or 0
   if frac >= 1 then
-    p.ring:SetVertexColor(0.2, 0.85, 0.25, 1)   -- alles heute abgegeben: ganzer Ring gruen
+    p.ring:SetVertexColor(0.2, 0.85, 0.25, 1)   -- alles erledigt: ganzer Ring gruen
   elseif hard then
     p.ring:SetVertexColor(0.85, 0.15, 0.15, 1)  -- schwierig: rot
   else
@@ -1701,9 +1715,13 @@ local function WritMenuEntries(w, g)
   local hard = IsHard(id)
   e[#e + 1] = { text = hard and "Remove hard mark" or "|cffff6060Mark as hard turn-in|r",
     func = function() SetHard(id, not hard) end }
-  local done = IsDoneToday(id)
-  e[#e + 1] = { text = done and "Clear 'turned in today'" or "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12:0:0|t Mark as turned in today",
-    func = function() SetDoneToday(id, not done) end }
+  if WF.QuestDone(id - WF.WRIT_QUEST) then
+    e[#e + 1] = { title = true, text = "|cff00ff00Completed on this character|r" }
+  else
+    local done = IsDone(id)
+    e[#e + 1] = { text = done and "Clear 'completed' mark" or "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12:0:0|t Mark as completed",
+      func = function() SetDone(id, not done) end }
+  end
   e[#e + 1] = { text = "Show in WritFinder", func = function()
     WF:Show()
     WF:SetTab("writs")
@@ -1717,6 +1735,8 @@ local function WritMenuEntries(w, g)
   e[#e + 1] = { text = "|cff999999Close|r", func = function() end }
   return e
 end
+
+WF.OpenMenu = OpenPinMenu
 
 function WF:OpenShopList()
   WF:Show()
@@ -1786,7 +1806,7 @@ function WF:UpdatePins()
   local shopIds = {}
   if WritFinderDB.shopRoute then
     for id in pairs(WF.ShopList()) do
-      if not IsDoneToday(id) and TargetName(id) then
+      if not IsDone(id) and TargetName(id) then
         shopIds[id] = true
         if not wanted[id] then
           wanted[id] = { id = id, tier = TierOf(id), target = TargetName(id), loc = Loc(id), hard = IsHard(id) }
@@ -1816,7 +1836,7 @@ function WF:UpdatePins()
         if not bought then g.bought = false end
       end
       if inShop or id == WF.focusID then g.planOnly = false end
-      local done = IsDoneToday(id)
+      local done = IsDone(id)
       if not done then g.done = false end
       local tot, wcraft = r.total, r.crafted
       if not tot then local t2, c2 = WF:WritTotal(id); tot, wcraft = t2, c2 and true end
@@ -1998,8 +2018,9 @@ function WF:LearnHere()
 end
 
 function WF:OnQuestTurnedIn(questID)
-  local id
-  if questID and C_QuestLog and C_QuestLog.GetTitleForQuestID then
+  local id = questID and questID + WF.WRIT_QUEST
+  if not (id and id >= FIRST_WRIT and id <= LAST_WRIT and TierOf(id) and TargetName(id)) then id = nil end
+  if not id and questID and C_QuestLog and C_QuestLog.GetTitleForQuestID then
     local ok, title = pcall(C_QuestLog.GetTitleForQuestID, questID)
     if ok and title then id = WritIDByTitle(title) end
   end
@@ -2007,13 +2028,14 @@ function WF:OnQuestTurnedIn(questID)
   if not id and p and GetTime and (GetTime() - p.t) < 120 then id = p.id end
   WF.pendingWrit = nil
   if not id then return end
-  SetDoneToday(id, true)
+  SetDone(id, true)
   if WritFinderDB.shop[id] then
     WritFinderDB.shop[id] = nil
     Print((TargetName(id) or "Writ") .. " removed from your shopping list.")
   end
   WF:UpdatePins()
-  Print((TargetName(id) or "Writ") .. " turned in. It gives rep again after the daily reset (in " .. ResetInText(id) .. ").")
+  local left = select(2, WF.DoneCount()) - WF.DoneCount()
+  Print((TargetName(id) or "Writ") .. " completed. " .. left .. " writs left on this character.")
   WF:Refresh()
 end
 
@@ -2228,7 +2250,8 @@ local function ShowRowTooltip(row)
     GameTooltip:AddLine("Getting there: " .. (stop.hint or "walk or ride") .. " (about " .. WF.Travel.Clock(stop.secs) .. " " .. from .. ")", 0.55, 0.8, 1, true)
     if stop.flyCost and stop.flyCost > 0 then GameTooltip:AddDoubleLine("Flight cost:", Money(stop.flyCost), 0.55, 0.8, 1, 1, 1, 1) end
   end
-  if r.done then GameTooltip:AddLine("Turned in today: no rep until the daily reset (in " .. ResetInText(r.id) .. ").", 0.2, 1, 0.2, true) end
+  if r.gold then GameTooltip:AddDoubleLine("Quest gold:", "up to " .. Money(r.gold) .. " (subtracted)", 1, 0.82, 0, 1, 1, 1) end
+  if r.done then GameTooltip:AddLine("Completed: this character can't turn it in again.", 0.2, 1, 0.2, true) end
   if r.hard then GameTooltip:AddLine("Marked as HARD.", 1, 0.25, 0.25) end
   if r.haveWrit then GameTooltip:AddLine("You already have the writ: " .. WF.HaveText(r.id, 1, "in your bags"), 0, 1, 0) end
   if r.haveItem then
@@ -2425,8 +2448,12 @@ local function CreateRow(parent, index)
     local r = self.data
     if not r then return end
     if IsControlKeyDown and IsControlKeyDown() then
-      SetDoneToday(r.id, not IsDoneToday(r.id))
-      Print(r.target .. (IsDoneToday(r.id) and " marked as turned in today." or " is no longer marked as turned in today."))
+      if WF.QuestDone(r.id - WF.WRIT_QUEST) then
+        Print(r.target .. " is completed on this character, so the mark can't be cleared.")
+      else
+        SetDone(r.id, not IsDone(r.id))
+        Print(r.target .. (IsDone(r.id) and " marked as completed." or " is no longer marked as completed."))
+      end
       GameTooltip:Hide()
       WF:Refresh()
       return
@@ -2602,6 +2629,7 @@ function WF:TogglePriceMenu(anchor)
   end
   if PF.menu:IsShown() then PF.menu:Hide() return end
   if zoneMenu then zoneMenu:Hide() end
+  if WF.donePopup then WF.donePopup:Hide() end
   if WF.planZoneMenu then WF.planZoneMenu:Hide() end
   PF.menu:ClearAllPoints()
   PF.menu.fromWindow = anchor and true or false
@@ -3006,7 +3034,8 @@ function WF:SetTab(t)
   end
   frame.sp:SetShown(t == "shop")
   frame.colBtn:SetShown(t == "writs" or t == "crates" or t == "shop")
-  if frame.resetTimer then frame.resetTimer:SetShown(t == "writs" or t == "shop") end
+  if frame.doneInfo then frame.doneInfo:SetShown(t == "writs" or t == "shop" or t == "rep") end
+  WF:PlaceStatus()
   for key, btn in pairs(frame.tabs) do
     if key == t then
       btn:LockHighlight()
@@ -3017,6 +3046,7 @@ function WF:SetTab(t)
     end
   end
   if zoneMenu then zoneMenu:Hide() end
+  if WF.donePopup and not (t == "writs" or t == "shop" or t == "rep") then WF.donePopup:Hide() end
   WF:Refresh()
   WF:UpdatePins()
 end
@@ -3159,50 +3189,57 @@ function WF:CreateUI()
   frame.lastScan = NewLabel(frame, "GameFontDisableSmall")
   frame.lastScan:SetPoint("TOPRIGHT", -148, -36)
 
-  -- Countdown bis zum taeglichen Reset (Writs geben dann wieder Rep)
-  local rs = CreateFrame("Frame", nil, frame)
-  local rsLastNext
-  rs:SetSize(150, 16)
-  rs:SetPoint("RIGHT", frame.lastScan, "LEFT", -18, 0)
-  rs.text = rs:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-  rs.text:SetPoint("RIGHT")
-  rs.text:SetJustifyH("RIGHT")
+  -- Fortschritt: wie viele Writs dieser Charakter schon abgegeben hat (jeder geht nur einmal).
+  -- Mittig oben als Plakette; die gruene Fuellung zeigt den Anteil.
+  local rs = WF.MakeCard(frame, 0.9)
+  rs:SetSize(200, 24)
+  rs:SetPoint("TOP", frame, "TOP", 0, -26)
+  if rs.SetBackdropBorderColor then rs:SetBackdropBorderColor(1, 0.82, 0, 0.9) end
+  rs.fill = rs:CreateTexture(nil, "BORDER")
+  rs.fill:SetPoint("TOPLEFT", 4, -4)
+  rs.fill:SetPoint("BOTTOMLEFT", 4, 4)
+  rs.fill:SetColorTexture(0.15, 0.75, 0.25, 0.45)
   rs.icon = rs:CreateTexture(nil, "OVERLAY")
-  rs.icon:SetTexture("Interface\\Icons\\INV_Misc_PocketWatch_01")
-  rs.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-  rs.icon:SetSize(13, 13)
+  rs.icon:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
+  rs.icon:SetSize(14, 14)
+  rs.text = rs:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  rs.text:SetPoint("CENTER", 9, 0)
   rs.icon:SetPoint("RIGHT", rs.text, "LEFT", -4, 0)
   function rs:Update()
-    local left = math.max(0, NextReset() - time())
-    local h, m = math.floor(left / 3600), math.floor((left % 3600) / 60)
-    self.text:SetText(string.format("|cff66ccffDaily reset in %dh %02dm|r", h, m))
-    -- Reset vorbei: Liste neu, damit abgegebene Writs wieder zaehlen
-    local nr = NextReset()
-    if rsLastNext and nr - rsLastNext > 3600 then
-      WF:Refresh()
-      WF:UpdatePins()
-    end
-    rsLastNext = nr
+    local n, all = WF.DoneCount()
+    self.text:SetText(string.format("Writs done  |cffffffff%d|r |cff999999/ %d|r", n, all))
+    local w = math.max(160, math.floor((self.text:GetStringWidth() or 120) + 48))
+    self:SetWidth(w)
+    local frac = (all > 0) and (n / all) or 0
+    self.fill:SetWidth(math.max(0.01, (w - 8) * frac))
+    self.fill:SetShown(frac > 0)
+    if WF.donePopup and WF.donePopup:IsShown() then WF.donePopup.Paint() end
   end
-  rs.elapsed = 0
-  rs:SetScript("OnUpdate", function(self, dt)
-    self.elapsed = self.elapsed + (dt or 0)
-    if self.elapsed < 5 then return end
-    self.elapsed = 0
-    self:Update()
-  end)
   rs:SetScript("OnShow", function(self) self:Update() end)
   rs:EnableMouse(true)
+  rs.hl = rs:CreateTexture(nil, "HIGHLIGHT")
+  rs.hl:SetPoint("TOPLEFT", 3, -3)
+  rs.hl:SetPoint("BOTTOMRIGHT", -3, 3)
+  rs.hl:SetColorTexture(1, 0.82, 0, 0.12)
+  rs:SetScript("OnMouseUp", function(self)
+    GameTooltip:Hide()
+    WF:ToggleDoneList(self)
+  end)
   rs:SetScript("OnEnter", function(self)
+    local n, all, per = WF.DoneCount()
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText("Daily reset")
-    GameTooltip:AddLine("Each Craftsman's Writ gives reputation once per day. After the reset, writs you turned in today count again.", 1, 1, 1, true)
-    GameTooltip:AddLine("Next reset: " .. date("%a %H:%M", NextReset()), 0.4, 0.8, 1)
+    GameTooltip:SetText("Completed writs")
+    GameTooltip:AddLine("Each Craftsman's Writ can be turned in once per character. Completed writs are hidden unless 'show completed' is ticked.", 1, 1, 1, true)
+    for _, t in ipairs({ "J", "E", "A" }) do
+      GameTooltip:AddDoubleLine(TIER_COLOR[t] .. TIER_NAME[t] .. "|r", per[t][1] .. " / " .. per[t][2], 1, 1, 1, 1, 1, 1)
+    end
+    GameTooltip:AddDoubleLine("All", n .. " / " .. all, 1, 0.82, 0, 1, 0.82, 0)
+    GameTooltip:AddLine("Click to see the list.", 0.5, 0.8, 1)
     GameTooltip:Show()
   end)
   rs:SetScript("OnLeave", function() GameTooltip:Hide() end)
   rs:Update()
-  frame.resetTimer = rs
+  frame.doneInfo = rs
 
   -- Tabs
   frame.tabs = {}
@@ -3258,6 +3295,14 @@ function WF:CreateUI()
       WF:UpdatePins()
     end), prev)
   end
+  local doneCb = NewCheck(wpf, "show completed", f.showDone, function(on)
+    Filter().showDone = on
+    WF:Refresh()
+    WF:UpdatePins()
+  end)
+  doneCb:SetPoint("LEFT", prev.label, "RIGHT", 28, -1)
+  wp.doneCb = doneCb
+  Tip(doneCb, "Show completed writs", "Each writ can only be turned in once per character. Completed ones are hidden in the list, on the map and on the shopping list; tick this to see them (dimmed, with a green check).")
 
   local priceBtn = CreateFrame("Button", nil, wpf, "UIPanelButtonTemplate")
   priceBtn:SetSize(150, 20)
@@ -3417,15 +3462,188 @@ function WF:ApplyFilterCollapse()
   frame.colBtn:SetText(collapsed and "Show filters" or "Hide filters")
   for _, p in ipairs({ frame.wp, frame.cp, frame.sp }) do
     p.filterFrame:SetShown(not collapsed)
-    local top = collapsed and -4 or -68
+    -- darunter: Ueberschrift (Status, z. B. Anzahl der Combos), Spaltenkoepfe, Liste
+    local top = collapsed and -4 or -66
     p.header:ClearAllPoints()
-    p.header:SetPoint("TOPLEFT", 14, top)
+    p.header:SetPoint("TOPLEFT", 14, top - 18)
     p.list.sf:ClearAllPoints()
-    p.list.sf:SetPoint("TOPLEFT", 14, top - 20)
+    p.list.sf:SetPoint("TOPLEFT", 14, top - 38)
     p.list.sf:SetPoint("BOTTOMRIGHT", -34, p.listBottom or 40)
   end
+  WF:PlaceStatus()
   if zoneMenu then zoneMenu:Hide() end
   if WF.planZoneMenu then WF.planZoneMenu:Hide() end
+end
+
+-- Liste der erledigten (oder offenen) Writs, aufgeklappt unter "Writs done"
+function WF:ToggleDoneList(anchor)
+  local m = WF.donePopup
+  if m and m:IsShown() then m:Hide() return end
+  if not m then
+    local COLW, ROWH = 252, 16
+    m = CreateFrame("Frame", "WritFinderDoneList", frame, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    m:SetFrameStrata("FULLSCREEN_DIALOG")
+    m:EnableMouse(true)
+    m:SetClampedToScreen(true)
+    if m.SetBackdrop then
+      m:SetBackdrop({
+        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = 14,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+      })
+      m:SetBackdropColor(0.04, 0.04, 0.04, 1)
+      m:SetBackdropBorderColor(1, 0.82, 0, 0.9)
+    end
+    local solid = m:CreateTexture(nil, "BACKGROUND", nil, -8)
+    solid:SetPoint("TOPLEFT", 3, -3)
+    solid:SetPoint("BOTTOMRIGHT", -3, 3)
+    solid:SetColorTexture(0.04, 0.04, 0.04, 1)
+    tinsert(UISpecialFrames, "WritFinderDoneList")
+    m:SetSize(3 * COLW + 44, 420)
+
+    m.title = NewLabel(m, "GameFontNormal")
+    m.title:SetPoint("TOPLEFT", 12, -11)
+    local close = CreateFrame("Button", nil, m, "UIPanelCloseButton")
+    close:SetSize(24, 24)
+    close:SetPoint("TOPRIGHT", -3, -3)
+
+    -- Umschalter: erledigt / offen
+    m.mode = "done"
+    m.chips = {}
+    local px = 12
+    for i, key in ipairs({ "done", "open" }) do
+      local c = CreateFrame("Button", nil, m, BackdropTemplateMixin and "BackdropTemplate" or nil)
+      if c.SetBackdrop then
+        c:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 10,
+          insets = { left = 2, right = 2, top = 2, bottom = 2 },
+        })
+      end
+      c.text = NewLabel(c, "GameFontHighlightSmall")
+      c.text:SetPoint("CENTER")
+      c:SetSize(110, 22)
+      c:SetPoint("TOPLEFT", px, -32)
+      px = px + 116
+      local hl = c:CreateTexture(nil, "HIGHLIGHT")
+      hl:SetPoint("TOPLEFT", 2, -2)
+      hl:SetPoint("BOTTOMRIGHT", -2, 2)
+      hl:SetColorTexture(1, 0.82, 0, 0.1)
+      c.key = key
+      c:SetScript("OnClick", function(self) m.mode = self.key; m.Paint() end)
+      m.chips[i] = c
+    end
+
+    local sf = CreateFrame("ScrollFrame", "WritFinderDoneScroll", m, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", 12, -64)
+    sf:SetPoint("BOTTOMRIGHT", -30, 12)
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(3 * COLW, 10)
+    sf:SetScrollChild(content)
+    m.heads, m.cols = {}, {}
+    for c, t in ipairs({ "J", "E", "A" }) do
+      local h = NewLabel(content, "GameFontNormalSmall")
+      h:SetPoint("TOPLEFT", (c - 1) * COLW + 2, -2)
+      m.heads[t] = h
+      m.cols[t] = { x = (c - 1) * COLW, rows = {} }
+    end
+    function m.Row(t, i)
+      local col = m.cols[t]
+      local r = col.rows[i]
+      if not r then
+        r = {}
+        r.name = NewLabel(content, "GameFontHighlightSmall")
+        r.name:SetPoint("TOPLEFT", col.x + 2, -20 - (i - 1) * ROWH)
+        r.name:SetWidth(COLW - 96)
+        r.name:SetJustifyH("LEFT")
+        if r.name.SetWordWrap then r.name:SetWordWrap(false) end
+        r.zone = NewLabel(content, "GameFontDisableSmall")
+        r.zone:SetPoint("TOPLEFT", col.x + COLW - 92, -20 - (i - 1) * ROWH)
+        r.zone:SetWidth(84)
+        r.zone:SetJustifyH("LEFT")
+        if r.zone.SetWordWrap then r.zone:SetWordWrap(false) end
+        col.rows[i] = r
+      end
+      return r
+    end
+
+    function m.Paint()
+      local lists, nDone, nAll = { J = {}, E = {}, A = {} }, 0, 0
+      for id = FIRST_WRIT, LAST_WRIT do
+        local t, target = TierOf(id), TargetName(id)
+        if t and target then
+          local done = IsDone(id)
+          nAll = nAll + 1
+          if done then nDone = nDone + 1 end
+          if done == (m.mode == "done") then
+            local list = lists[t]
+            list[#list + 1] = { name = target, zone = Loc(id).zone or UNKNOWN_ZONE }
+          end
+        end
+      end
+      m.title:SetText(m.mode == "done" and "Completed writs" or "Writs still open")
+      for _, c in ipairs(m.chips) do
+        local on = m.mode == c.key
+        c.text:SetText(c.key == "done" and ("Done (" .. nDone .. ")") or ("Open (" .. (nAll - nDone) .. ")"))
+        if c.SetBackdropColor then
+          c:SetBackdropColor(on and 0.25 or 0.08, on and 0.2 or 0.08, on and 0.05 or 0.08, 1)
+          c:SetBackdropBorderColor(on and 1 or 0.4, on and 0.82 or 0.4, on and 0 or 0.4, 1)
+        end
+      end
+      local icon = m.mode == "done" and "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12:0:0|t " or ""
+      local most = 0
+      for _, t in ipairs({ "J", "E", "A" }) do
+        local list = lists[t]
+        table.sort(list, function(a, b) return a.name < b.name end)
+        m.heads[t]:SetText(TIER_COLOR[t] .. TIER_NAME[t] .. "|r  |cff999999" .. #list .. "|r")
+        for i, w in ipairs(list) do
+          local r = m.Row(t, i)
+          r.name:SetText(icon .. w.name)
+          r.zone:SetText(w.zone)
+          r.name:Show(); r.zone:Show()
+        end
+        for i = #list + 1, #m.cols[t].rows do
+          m.cols[t].rows[i].name:Hide()
+          m.cols[t].rows[i].zone:Hide()
+        end
+        if #list == 0 then
+          local r = m.Row(t, 1)
+          r.name:SetText("|cff888888" .. (m.mode == "done" and "none yet" or "all done") .. "|r")
+          r.zone:SetText("")
+          r.name:Show(); r.zone:Show()
+        end
+        most = math.max(most, #list, 1)
+      end
+      content:SetHeight(24 + most * ROWH)
+    end
+    m:Hide()
+    WF.donePopup = m
+  end
+  if zoneMenu then zoneMenu:Hide() end
+  if PF.menu then PF.menu:Hide() end
+  if WF.planZoneMenu then WF.planZoneMenu:Hide() end
+  m:ClearAllPoints()
+  m:SetPoint("TOP", anchor, "BOTTOM", 0, -4)
+  m.Paint()
+  m:Show()
+end
+
+-- Status: in Writs, Crates und Shopping als kleine Ueberschrift unter den Filtern, sonst oben links
+function WF:PlaceStatus()
+  if not (frame and frame.status and frame.wp) then return end
+  local p = ({ writs = frame.wp, crates = frame.cp, shop = frame.sp })[ActiveTab()]
+  frame.status:ClearAllPoints()
+  if p then
+    frame.status:SetParent(p)
+    frame.status:SetFontObject("GameFontNormal")
+    frame.status:SetPoint("TOPLEFT", p, "TOPLEFT", 18, WritFinderDB.filtersCollapsed and -6 or -68)
+  else
+    frame.status:SetParent(frame)
+    frame.status:SetFontObject("GameFontNormalSmall")
+    frame.status:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -35)
+  end
 end
 
 function WF:SetStatus(msg)
@@ -3456,11 +3674,13 @@ function WF:RefreshWrits()
   wp.priceBtn:SetText("Price: " .. PF.Text())
   wp.mapCb:SetChecked(WritFinderDB.mapPins and true or false)
   wp.hardCb:SetChecked(f.hideHard and true or false)
+  wp.doneCb:SetChecked(f.showDone and true or false)
+  if frame.doneInfo then frame.doneInfo:Update() end
   wp.craftCb:SetChecked(WritFinderDB.useCrafting and true or false)
   local profs = WF:MyProfessions()
   wp.craftCb.profs = #profs > 0 and table.concat(profs, ", ") or nil
 
-  local rows, missing, hidden, priceHidden = WF:Compute(false)
+  local rows, missing, hidden, priceHidden, doneHidden, lowTiers = WF:Compute(false)
   local data = {}
   for _, r in ipairs(rows) do data[#data + 1] = r end
   for _, r in ipairs(missing) do
@@ -3487,10 +3707,11 @@ function WF:RefreshWrits()
   if #missing > 0 and not f.showMissing then extra[#extra + 1] = "+" .. #missing .. " without item on AH" end
   if hidden > 0 then extra[#extra + 1] = hidden .. " hard ones hidden" end
   if priceHidden and priceHidden > 0 then extra[#extra + 1] = priceHidden .. " outside the price filter" end
-  local doneN = 0
-  for _, r in ipairs(rows) do if r.done then doneN = doneN + 1 end end
-  if doneN > 0 then extra[#extra + 1] = doneN .. " done today" end
-  WF:SetStatus(#rows .. " writ combos" .. (#extra > 0 and ("  (" .. table.concat(extra, ", ") .. ")") or ""))
+  if doneHidden > 0 then extra[#extra + 1] = doneHidden .. " completed hidden" end
+  for _, t in ipairs({ "E", "A" }) do
+    if lowTiers[t] then extra[#extra + 1] = TIER_NAME[t] .. " from level " .. WF.TIER_LEVEL[t] end
+  end
+  WF:SetStatus(#rows .. " writ combos" .. (#extra > 0 and ("   |cff999999" .. table.concat(extra, "  ·  ") .. "|r") or ""))
 
   local parts = {}
   for _, s in ipairs(SEALED) do
@@ -3536,7 +3757,7 @@ function WF:RefreshCrates()
   if #missing > 0 then extra[#extra + 1] = #missing .. " without crate on AH" end
   if hidden > 0 then extra[#extra + 1] = "+" .. hidden .. " not on AH hidden" end
   WF:SetStatus(#rows .. " Crates" .. (receipt and " |cffffd100(crate price only)|r" or "") ..
-    (#extra > 0 and ("  (" .. table.concat(extra, ", ") .. ")") or ""))
+    (#extra > 0 and ("   |cff999999" .. table.concat(extra, "  ·  ") .. "|r") or ""))
   if receipt then
     list.footer:SetText("")
     return
@@ -3564,9 +3785,9 @@ local STANDINGS = {
 }
 local REP_METHODS = {
   { key = "receipt", label = "Forged Delivery Receipt (empty crate)", rep = 50, favor = 15 },
-  { key = "J", label = "Journeyman writ", rep = 75 },
-  { key = "E", label = "Expert writ", rep = 125 },
-  { key = "A", label = "Artisan writ", rep = 200 },
+  { key = "J", label = "Journeyman writ", rep = REP.J },
+  { key = "E", label = "Expert writ", rep = REP.E },
+  { key = "A", label = "Artisan writ", rep = REP.A },
 }
 
 local function FindFactionByName(name)
@@ -3630,12 +3851,19 @@ function WF:CheapestPerRep()
   local ok, rows = pcall(WF.Compute, WF, true)
   PF.off = was
   f.J, f.E, f.A, f.zones = saved.J, saved.E, saved.A, saved.zones
-  -- Jeder Writ zaehlt nur einmal am Tag: Liste der einzelnen Angebote, guenstigste zuerst
+  -- Billigste bestueckte Crate (fuer Shipping Label und You're Hired!)
+  local cf = CFilter()
+  local cs = { cf.AP, cf.JM, cf.EX, cf.AR, cf.crafted, cf.gathered, cf.myLevel }
+  cf.AP, cf.JM, cf.EX, cf.AR, cf.crafted, cf.gathered, cf.myLevel = true, true, true, true, true, true, true
+  local okC, crows = pcall(WF.ComputeCrates, WF)
+  cf.AP, cf.JM, cf.EX, cf.AR, cf.crafted, cf.gathered, cf.myLevel = cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7]
+  if okC and crows then for _, c in ipairs(crows) do take("crate", c.total) end end
+  -- Jeder Writ geht nur einmal: Liste der einzelnen offenen Angebote, guenstigste zuerst
   local offers = { J = {}, E = {}, A = {}, all = {} }
   if ok and rows then
     for _, r in ipairs(rows) do
       if not r.done then
-        local o = { tier = r.tier, total = r.total, perRep = r.perRep, rep = REP[r.tier] }
+        local o = { tier = r.tier, total = r.net or r.total, perRep = r.perRep, rep = REP[r.tier] }
         table.insert(offers[r.tier], o)
         table.insert(offers.all, o)
         if not r.haveWrit and not r.haveItem then take(r.tier, r.perRep) end
@@ -3659,13 +3887,14 @@ local HELP_TEXT = table.concat({
   " ",
   "|cffffd100Writs tab|r",
   "Lists Craftsman's Writs sorted by gold per reputation: writ price plus the price of the requested item.",
-  "Journeyman writs give 75 rep, Expert 125, Artisan 200. Each order only counts once per day.",
+  "Journeyman writs give 175 rep, Expert 225, Artisan 300. Each writ can be turned in only once per character. Expert writs need level 20, Artisan level 35; below that they are left out.",
   "Anything you already have (writ or item) counts as 0 gold. Green 'you have it' means it is in your bags; blue 'in bank' or 'in mail' (bought on the AH, not picked up yet) means you have to fetch it first. 'also without item on AH' shows writs whose item you would have to craft.",
-  "The clock at the top of the Writs and Shopping tabs counts down to the daily reset. After it, writs you turned in today give rep again and the list updates by itself.",
+  "'Writs done' at the top of the window shows how many writs this character has turned in; the green fill is your progress. Hover it for each tier, click it for the list of completed writs (or the ones still open). Completed writs are left out of the list, the map, the route and the shopping list; tick 'show completed' to see them.",
+  "'Subtract quest gold' (settings above) takes the gold a writ quest pays off its price per rep: up to 1g for Journeyman, 2g 50s for Expert, 6g for Artisan. That is the most it pays, so the real price can be a bit higher. It counts here, in the Rep tab and in the generator.",
   "'Use my crafting': open your profession window once so WritFinder learns your recipes (per character). Then it compares the AH price of each requested item with the cost of crafting it and uses whichever is cheaper. Crafted items show your profession icon in the item column; the row tooltip lists the materials. Materials in your bags count as free, materials you can craft yourself (for example bars from ore) are priced by their cheapest way, and vendor materials use the price WritFinder or Auctionator saw at a vendor. Items you can craft but nobody sells on the AH now appear in the list too.",
   "Each row has three icons on the right: the map icon shows the turn-in on the world map and minimap (click again to hide it), the writ icon searches the writ on the AH, and the item icon searches the requested item on the AH. The AH icons only work while the auction house is open; otherwise they are grey. The writ icon also stays grey while the item is not on the AH and not in your bags, so you don't buy a writ without its item.",
   "Only the selected writ is shown on the map, and only while this window is open. The map badge shows the writ's icon in a blue ring (red for hard turn-ins).",
-  "A green check on the right means you turned that writ in today: it gives no rep until the daily reset, so it is dimmed and moved to the end. This is detected automatically; Ctrl-click a row to set or clear the check by hand.",
+  "A green check on the right means this character already turned that writ in. WritFinder asks the game, so writs turned in before you installed it count too. Ctrl-click a row to set or clear the check by hand (only for writs the game doesn't list as done).",
   "Right-click a row: marks the turn-in as hard (on the map: right-click menu). 'hide hard turn-ins' removes them from the list. Hard turn-ins get a red circle on the map.",
   "'Price' opens the price filter: a maximum per writ (writ plus item, e.g. 5g) and/or only some price ratings (Great to High, the same scale as on the map). It works for the list and for 'Show all writs on map'; your shopping list is never filtered. With OpenMap the filter also has its own button on the map: click it to open the filter there, right-click to clear it.",
   "'Zones' picks where you want to turn in: one or more zones, or with one click all of Eastern Kingdoms or Kalimdor. The number next to each zone is how many writs it has. It works for the list and for 'Show all writs on map'.",
@@ -3674,9 +3903,9 @@ local HELP_TEXT = table.concat({
   "|cffffd100Shopping tab (plan a route)|r",
   "Plan with the world map open (no auction house needed): tick 'Show all writs on map' (Writs tab, filter bar) to see every listed writ on the map. It stays on until you turn it off, even with this window closed.",
   "Button on the map: open the OpenMap menu, tab 'On the map', section 'WritFinder', and click the star next to 'Writs'. The button then sits on the map's edge next to OpenMap's other buttons: left-click turns the writs on the map on or off, right-click opens WritFinder.",
-  "Badge colours: blue ring = normal, red ring = hard turn-in. The ring fills green clockwise from the top as writs there are turned in today (one of three = a third), fully green when all are done. Hovering a badge shows the total price (writ plus item) and a price rating with five bars: where that writ ranks by gold per rep among all writs on the AH right now (great, good, fair, increased, high price). The rating uses market prices: a writ or item you already carry does not make it look cheaper.",
+  "Badge colours: blue ring = normal, red ring = hard turn-in. The ring fills green clockwise from the top as writs there are completed (one of three = a third), fully green when all are done. Hovering a badge shows the total price (writ plus item) and a price rating with five bars: where that writ ranks by gold per rep among all writs on the AH right now (great, good, fair, increased, high price). The rating uses market prices: a writ or item you already carry does not make it look cheaper.",
   "Adding a writ to the shopping list from the map opens the shopping list.",
-  "On the map, left-click a badge to put the writ on your shopping list (or take it off). Right-click a badge for a menu: shopping list, hard turn-in, turned in today, show in WritFinder and a TomTom waypoint. If one customer has several writs, pick the writ first. The menu lists each writ with its total price and a short price rating (Great, Good, Fair, Increased, High), the same scale as the bars in the hover tooltip.",
+  "On the map, left-click a badge to put the writ on your shopping list (or take it off). Right-click a badge for a menu: shopping list, hard turn-in, completed, show in WritFinder and a TomTom waypoint. If one customer has several writs, pick the writ first. The menu lists each writ with its total price and a short price rating (Great, Good, Fair, Increased, High), the same scale as the bars in the hover tooltip.",
   "Add writs to your shopping list with the bag icon in a row, or with the badges on the map. Writs on the list get a gold background.",
   "To add several writs at once, press the mouse button on a bag icon, hold it and drag over the other bag icons. The first row decides: if it was not on the list, every row you drag over is added; if it was, they are all removed.",
   "The Shopping tab lists them in route order with what is still to buy. At the auction house, use the writ and item icons there to search.",
@@ -3693,7 +3922,7 @@ local HELP_TEXT = table.concat({
   "Lists Waylaid Crates sorted by gold per Merchant's Favor: crate price plus the cheapest bundle that fills it.",
   "You only need one bundle. What you have in your bags or bank is already subtracted: the bundle price then starts with the amount you still have to buy in yellow (e.g. '8x 5g 20s' for a 20x bundle), and the tooltip shows what the whole bundle would cost on the AH. The bugged 40 Linen Cloth bundle is skipped.",
   "Favor: gathered goods 5 / 10 / 15 / 20, crafted goods 10 / 20 / 30 / 40 (Apprentice to Artisan). A '?' means the Artisan value is expected, not confirmed.",
-  "Filled crates give Favor and a little silver, but no reputation. Your very first crate gives a one-time Shipping Label quest: +50 Favor, +2000 rep.",
+  "Filled crates give Favor and a little silver, but no reputation. Your very first crate gives a one-time Shipping Label quest: +50 Favor, +2000 rep. After it come You're Hired! (3 more filled crates: +3000 rep, +25 Favor) and Special Deliveries (3 writs: +4000 rep, +30 Favor).",
   "'also crates not on AH' shows what filling a crate would cost, for example one you looted yourself.",
   "'sort by crate price only' is for Forged Delivery Receipts: put one on an EMPTY crate and turn it in for +50 rep (no Favor). Only the crate price counts then, and the unlabeled Waylaid Crate is included. Each receipt also costs 15 Merchant's Favor; that is not included in this list.",
   "With the auction house open: click the Crate column to search the crate, the Bundle column to search the cheapest bundle, Shift-click the Bundle column to search all bundles.",
@@ -3701,13 +3930,14 @@ local HELP_TEXT = table.concat({
   " ",
   "|cffffd100Rep tab|r",
   "Reads your reputation with your supply faction. Click 'Turn-ins needed' to open the table with how many receipts or writs you need for the next two tiers; closed, the bar shows the cheapest mix for the next tier.",
-  "Each writ order only counts once per day, so the writ rows add up the cheapest different writs of that tier on the AH. If there aren't enough today, it says how many are available ('only 5 today') and what those cost.",
+  "Each writ can be turned in only once, so the writ rows add up the cheapest different writs of that tier you haven't done yet. If there aren't enough on the AH, it says how many are available ('only 5 on AH') and what those cost.",
+  "'One-time quests' shows which of Shipping Label, You're Hired! and Special Deliveries this character still has to do, what they need and what the crates cost. Hover the row for details. WritFinder recognizes them by their English names; if it misses one, click the row to tick it off by hand.",
   "Receipt estimates use the cheapest crate price for every receipt.",
-  "'Cheapest mix today' first takes every writ that is cheaper per rep than a receipt (each once), then fills the rest with receipts. Art. = Artisan, Exp. = Expert, Jour. = Journeyman, rcpt. = receipts.",
+  "'Cheapest mix' first counts the one-time quests you haven't done, then takes every writ that is cheaper per rep than a receipt (each once), then fills the rest with receipts. Art. = Artisan, Exp. = Expert, Jour. = Journeyman, rcpt. = receipts.",
   "Forged Delivery Receipts also show their Favor cost (15 Merchant's Favor each). Your current Favor and how many receipts it buys are shown next to 'Clear'.",
   "If your reputation can't be read, type the missing rep into 'Missing rep (manual)'.",
   "Tier limits used: Friendly 6000, Honored 12000, Revered 21000 (as in Classic).",
-  "The 'Shopping List Generator' (Rep tab) builds a shopping list for you: click a goal (next tier, the one after, or type your own amount of rep), which tiers, where you want to turn in (one or more zones, or with one click all of Eastern Kingdoms or Kalimdor) and, if you like, a maximum price per writ. It takes the cheapest writs per rep that fit, each once, and shows the number of writs, the rep, the total cost and the gold per rep before you click 'Create shopping list'. That replaces your shopping list, or adds to it with 'add to current list'; writs already on the list then count towards the goal. Receipts are not part of it, since they can't go on the shopping list.",
+  "The 'Shopping List Generator' (Rep tab) builds a shopping list for you: click a goal (next tier, the one after, or type your own amount of rep), which tiers, where you want to turn in (one or more zones, or with one click all of Eastern Kingdoms or Kalimdor) and, if you like, a maximum price per writ. It counts the one-time quests you haven't done yet (and picks at least the 3 writs Special Deliveries needs), then takes the cheapest open writs per rep that fit, each once, and shows the number of writs, the rep, the total cost and the gold per rep before you click 'Create shopping list'. That replaces your shopping list, or adds to it with 'add to current list'; writs already on the list then count towards the goal. Receipts are not part of it, since they can't go on the shopping list.",
   " ",
   "|cffffd100Customization|r",
   "The sliders above change the size of the map and minimap icons, the window size, and how thick and visible the route line is. Each goes from 0 to 10 and snaps to whole steps; 5 is the default (route opacity: 9). Mouse wheel works too. 'Reset look' puts everything back.",
@@ -3731,6 +3961,10 @@ function WF:CreateHelpPanel(hp)
       function(on) WritFinderDB.filtersCollapsed = on; WF:ApplyFilterCollapse() end },
     { "Offer to turn in all sealed crates at once", function() return WritFinderDB.crateAsk ~= false end,
       function(on) WritFinderDB.crateAsk = on end },
+    { "Show completed writs", function() return Filter().showDone end,
+      function(on) Filter().showDone = on; WF:UpdatePins() end },
+    { "Subtract quest gold from writ prices (up to 1g / 2g 50s / 6g)", function() return WritFinderDB.questGold end,
+      function(on) WritFinderDB.questGold = on; WF:UpdatePins() end },
   }
   for i, it in ipairs(items) do
     local cb = NewCheck(hp, it[1], it[2](), function(on)
@@ -3746,7 +3980,7 @@ function WF:CreateHelpPanel(hp)
   end
   local resetBtn = CreateFrame("Button", nil, hp, "UIPanelButtonTemplate")
   resetBtn:SetSize(150, 22)
-  resetBtn:SetPoint("TOPLEFT", 18, -112)
+  resetBtn:SetPoint("TOPLEFT", 18, -136)
   resetBtn:SetText("Clear saved prices")
   resetBtn:SetScript("OnClick", function()
     WritFinderDB.prices = {}
@@ -3767,7 +4001,7 @@ function WF:CreateHelpPanel(hp)
 
   -- Darstellung
   local chead = NewLabel(hp, "GameFontNormal", "Customization")
-  chead:SetPoint("TOPLEFT", 18, -146)
+  chead:SetPoint("TOPLEFT", 18, -170)
   local function ApplyScale()
     local v = Look("uiScale")
     if frame then frame:SetScale(v) end
@@ -3790,13 +4024,13 @@ function WF:CreateHelpPanel(hp)
     end)
     local col = (i - 1) % 3
     local row = math.floor((i - 1) / 3)
-    s:SetPoint("TOPLEFT", 22 + col * 280, -176 - row * 46)
+    s:SetPoint("TOPLEFT", 22 + col * 280, -200 - row * 46)
     s.key = key
     hp.sliders[#hp.sliders + 1] = s
   end
   local lookBtn = CreateFrame("Button", nil, hp, "UIPanelButtonTemplate")
   lookBtn:SetSize(120, 22)
-  lookBtn:SetPoint("TOPLEFT", 22 + 2 * 280, -218)
+  lookBtn:SetPoint("TOPLEFT", 22 + 2 * 280, -242)
   lookBtn:SetText("Reset look")
   lookBtn:SetScript("OnClick", function()
     wipe(WritFinderDB.style)
@@ -3807,15 +4041,15 @@ function WF:CreateHelpPanel(hp)
 
   local sep = hp:CreateTexture(nil, "ARTWORK")
   sep:SetColorTexture(1, 0.82, 0, 0.25)
-  sep:SetPoint("TOPLEFT", 14, -262)
-  sep:SetPoint("TOPRIGHT", -14, -262)
+  sep:SetPoint("TOPLEFT", 14, -286)
+  sep:SetPoint("TOPRIGHT", -14, -286)
   sep:SetHeight(1)
   local hhead = NewLabel(hp, "GameFontNormalLarge", "Help")
-  hhead:SetPoint("TOPLEFT", 18, -270)
+  hhead:SetPoint("TOPLEFT", 18, -294)
 
   -- Hilfe
   local sf = CreateFrame("ScrollFrame", "WritFinderHelpScroll", hp, "UIPanelScrollFrameTemplate")
-  sf:SetPoint("TOPLEFT", 16, -294)
+  sf:SetPoint("TOPLEFT", 16, -318)
   sf:SetPoint("BOTTOMRIGHT", -34, 16)
   local content = CreateFrame("Frame", nil, sf)
   content:SetSize(790, 10)
@@ -3936,7 +4170,7 @@ function WF:CreateRepPanel(rp)
   local tbl = CreateFrame("Frame", nil, rp)
   tbl:SetPoint("TOPLEFT", sum, "BOTTOMLEFT", 0, -2)
   tbl:SetPoint("TOPRIGHT", sum, "BOTTOMRIGHT", 0, -2)
-  tbl:SetHeight(20 + (#REP_METHODS + 1) * 20)
+  tbl:SetHeight(20 + (#REP_METHODS + 2) * 20)
   rp.tbl = tbl
   local header = CreateFrame("Frame", nil, tbl)
   header:SetHeight(20)
@@ -3960,7 +4194,7 @@ function WF:CreateRepPanel(rp)
   rp.head[1]:SetText("Method")
   rp.head[2]:SetText("Rep each")
   rp.lines = {}
-  for i = 1, #REP_METHODS + 1 do
+  for i = 1, #REP_METHODS + 2 do
     local row = CreateFrame("Frame", nil, tbl)
     row:SetHeight(20)
     row:SetPoint("TOPLEFT", 0, -20 - (i - 1) * 20)
@@ -3977,6 +4211,18 @@ function WF:CreateRepPanel(rp)
     end
     rp.lines[i] = row
   end
+  -- Zeile der Einmal-Quests: Tooltip mit dem Stand, Klick zum Abhaken von Hand
+  local qrow = rp.lines[#REP_METHODS + 1]
+  qrow:EnableMouse(true)
+  local qhl = qrow:CreateTexture(nil, "HIGHLIGHT")
+  qhl:SetAllPoints()
+  qhl:SetColorTexture(1, 0.82, 0, 0.08)
+  qrow:SetScript("OnEnter", function(self) if WF.Quests then WF.Quests.Tooltip(self) end end)
+  qrow:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  qrow:SetScript("OnMouseUp", function()
+    GameTooltip:Hide()
+    if WF.Quests then WF.OpenMenu(WF.Quests.MenuEntries()) end
+  end)
 
   WF:CreatePlanBox(rp)
   WF:LayoutRep(rp)
@@ -4044,21 +4290,24 @@ function WF:PlanBuild(need)
   if p.keep then
     for id in pairs(WF.ShopList()) do
       local t = TierOf(id)
-      if t and not IsDoneToday(id) then
+      if t and not IsDone(id) then
         res.rep = res.rep + REP[t]
         res.kept = res.kept + 1
-        res.cost = res.cost + (WF:WritTotal(id) or 0)
+        res.cost = res.cost + (WF:WritTotal(id) or 0) - ((WritFinderDB.questGold and WF.QUEST_GOLD[t]) or 0)
       end
     end
   end
   local cands = WF:PlanCandidates()
-  local left = need - res.rep
+  -- Offene Einmal-Quests bringen ihren Ruf dazu; Special Deliveries braucht dafuer 3 Writs
+  local _, qrep, _, qwrits = WF.QuestsFor(need - res.rep)
+  res.questRep = qrep
+  local left = need - res.rep - qrep
   if left > 0 then
     -- Billigste Auswahl, die mindestens "left" Rep bringt (Rep-Werte sind Vielfache von 25)
     local C = math.ceil(left / 25)
     local dp, from = { [0] = 0 }, {}
     for i, c in ipairs(cands) do
-      local w, cost, f = REP[c.tier] / 25, c.total, {}
+      local w, cost, f = REP[c.tier] / 25, c.net or c.total, {}
       for s = C, 0, -1 do
         if dp[s] then
           local ns = math.min(C, s + w)
@@ -4081,10 +4330,21 @@ function WF:PlanBuild(need)
     for _, c in ipairs(picks) do
       res.picks[#res.picks + 1] = c
       res.rep = res.rep + REP[c.tier]
-      res.cost = res.cost + c.total
+      res.cost = res.cost + (c.net or c.total)
     end
   end
-  res.short = math.max(0, need - res.rep)
+  -- fuer Special Deliveries mindestens qwrits Writs
+  local chosen = {}
+  for _, c in ipairs(res.picks) do chosen[c] = true end
+  for _, c in ipairs(cands) do
+    if #res.picks + res.kept >= qwrits then break end
+    if not chosen[c] then
+      res.picks[#res.picks + 1] = c
+      res.rep = res.rep + REP[c.tier]
+      res.cost = res.cost + (c.net or c.total)
+    end
+  end
+  res.short = math.max(0, need - res.rep - qrep)
   return res
 end
 
@@ -4318,6 +4578,13 @@ function WF:RefreshPlan()
   local res = WF:PlanBuild(need)
   pb.result = res
   local n = #res.picks
+  if n == 0 and res.kept == 0 and res.questRep > 0 and res.short == 0 then
+    WF.PlanStats(pb, nil)
+    pb.res1:SetText("|cff00ff00The one-time quests you haven't done yet cover this goal (+" .. res.questRep .. " rep).|r")
+    pb.res2:SetText("|cff999999See 'One-time quests' under 'Turn-ins needed'. No writs needed.|r")
+    pb.go:Disable()
+    return
+  end
   if n == 0 and res.kept == 0 then
     WF.PlanStats(pb, nil)
     pb.res1:SetText("|cffff8080No writs on the AH fit these conditions.|r")
@@ -4342,11 +4609,12 @@ function WF:RefreshPlan()
     if counts[t] > 0 then parts[#parts + 1] = TIER_COLOR[t] .. counts[t] .. " " .. TIER_NAME[t] .. "|r" end
   end
   if res.kept > 0 then parts[#parts + 1] = "|cffffd100" .. res.kept .. " already on your list|r" end
+  if res.questRep > 0 then parts[#parts + 1] = "|cffffd100+" .. res.questRep .. " from one-time quests|r" end
   local nz = 0
   for _ in pairs(zones) do nz = nz + 1 end
   pb.res2:SetText(table.concat(parts, ", ") .. (nz > 0 and ("   |cff999999" .. nz .. (nz == 1 and " zone" or " zones") .. "|r") or ""))
   if res.short > 0 then
-    pb.res3:SetText(string.format("|cffff8080%d rep missing:|r |cff999999not enough matching writs today. The rest could come from %d receipts or tomorrow's writs.|r",
+    pb.res3:SetText(string.format("|cffff8080%d rep missing:|r |cff999999not enough matching open writs on the AH. The rest could come from %d receipts.|r",
       res.short, math.ceil(res.short / RECEIPT_REP)))
   end
   pb.go:SetEnabled(n > 0)
@@ -4633,6 +4901,7 @@ function WF:TogglePlanZones(anchor)
     WF.planZoneMenu = m
   end
   if PF.menu then PF.menu:Hide() end
+  if WF.donePopup then WF.donePopup:Hide() end
   local counts = {}
   for _, r in ipairs(WF:PlanCandidates(true)) do
     local z = r.zone or UNKNOWN_ZONE
@@ -4650,6 +4919,7 @@ function WF:ToggleZoneMenu(anchor)
       function() WF:Refresh(); WF:UpdatePins() end)
   end
   if PF.menu then PF.menu:Hide() end
+  if WF.donePopup then WF.donePopup:Hide() end
   local counts = {}
   local rows, missing = WF:Compute(true)
   for _, r in ipairs(rows) do
@@ -4665,7 +4935,7 @@ function WF:ToggleZoneMenu(anchor)
   WF.ShowZonePopup(zoneMenu, anchor, counts, false)
 end
 
--- Writs: die n guenstigsten verschiedenen Angebote dieser Stufe (jedes nur einmal am Tag)
+-- Writs: die n guenstigsten verschiedenen offenen Angebote dieser Stufe (jeder Writ geht nur einmal)
 local function WritCountText(rem, each, list)
   if not rem or rem <= 0 then return "|cff00ff00done|r" end
   local n = math.ceil(rem / each)
@@ -4677,21 +4947,51 @@ local function WritCountText(rem, each, list)
   if n <= avail then
     return txt .. "  |cff999999(~" .. Money(sum) .. ")|r"
   end
-  return txt .. "  |cffff8080(only " .. avail .. " today, ~" .. Money(sum) .. ")|r"
+  return txt .. "  |cffff8080(only " .. avail .. " on AH, ~" .. Money(sum) .. ")|r"
 end
 
--- Guenstigste Mischung heute: Writs, die pro Rep billiger als ein Receipt sind (je einmal), Rest mit Receipts
+-- Offene Einmal-Quests, die fuer "rem" Rep noetig sind: Anzahl, Rep, Crates, Writs
+function WF.QuestsFor(rem)
+  local n, rep, crates, writs = 0, 0, 0, 0
+  for _, q in ipairs(WF.Quests and WF.Quests.Open() or {}) do
+    if rep >= rem then break end
+    n = n + 1
+    rep = rep + q.rep
+    crates = crates + (q.crates or 0)
+    writs = math.max(writs, q.writs or 0)
+  end
+  return n, rep, crates, writs
+end
+
+local function QuestText(rem, cheap)
+  if not rem or rem <= 0 then return "|cff00ff00done|r" end
+  local n, rep, crates, writs = WF.QuestsFor(rem)
+  if n == 0 then return "|cff00ff00all done|r" end
+  local need = {}
+  if crates > 0 then need[#need + 1] = crates .. (crates == 1 and " crate" or " crates") .. (cheap.crate and (" ~" .. Money(crates * cheap.crate)) or "") end
+  if writs > 0 then need[#need + 1] = writs .. " writs" end
+  return "|cffffffff" .. n .. "x|r  |cff999999(+" .. rep .. "; " .. table.concat(need, ", ") .. ")|r"
+end
+
+-- Guenstigste Mischung: erst die offenen Einmal-Quests, dann Writs, die pro Rep billiger als ein Receipt sind (je einmal), Rest mit Receipts
 local function MixText(rem, cheap)
   if not rem or rem <= 0 then return "|cff00ff00done|r" end
   local offers = cheap.offers and cheap.offers.all or {}
   local rUnit = cheap.receipt and (cheap.receipt * RECEIPT_REP) or nil
   local left, cost, counts = rem, 0, { J = 0, E = 0, A = 0 }
+  local qn, qrep, crates, needWrits = WF.QuestsFor(rem)
+  left = left - qrep
+  if crates > 0 and cheap.crate then cost = cost + crates * cheap.crate end
+  local taken = 0
   for _, o in ipairs(offers) do
-    if left <= 0 then break end
-    if cheap.receipt and o.perRep >= cheap.receipt then break end
+    if taken >= needWrits then
+      if left <= 0 then break end
+      if cheap.receipt and o.perRep >= cheap.receipt then break end
+    end
     counts[o.tier] = counts[o.tier] + 1
     cost = cost + o.total
     left = left - o.rep
+    taken = taken + 1
   end
   local receipts = 0
   if left > 0 and rUnit then
@@ -4700,6 +5000,7 @@ local function MixText(rem, cheap)
     left = 0
   end
   local parts = {}
+  if qn > 0 then parts[#parts + 1] = "|cffffd100" .. qn .. (qn == 1 and " quest" or " quests") .. "|r" end
   if counts.A > 0 then parts[#parts + 1] = TIER_COLOR.A .. counts.A .. " Art.|r" end
   if counts.E > 0 then parts[#parts + 1] = TIER_COLOR.E .. counts.E .. " Exp.|r" end
   if counts.J > 0 then parts[#parts + 1] = TIER_COLOR.J .. counts.J .. " Jour.|r" end
@@ -4798,8 +5099,16 @@ function WF:RefreshRep(fromButton)
       cells[4]:SetText(remAfter and WritCountText(remAfter, m.rep, list) or "|cff888888-|r")
     end
   end
-  local mix = rp.lines[#REP_METHODS + 1].cells
-  mix[1]:SetText("|cff00ff00Cheapest mix today|r")
+  local qc = rp.lines[#REP_METHODS + 1].cells
+  local open = WF.Quests and WF.Quests.Open() or {}
+  local openRep = 0
+  for _, q in ipairs(open) do openRep = openRep + q.rep end
+  qc[1]:SetText("|cffffd100One-time quests|r  |cff999999(" .. (#open == 0 and "all done" or (#open .. " open")) .. ")|r")
+  qc[2]:SetText(openRep > 0 and ("+" .. openRep) or "")
+  qc[3]:SetText(remNext and QuestText(remNext, cheap) or "|cff888888-|r")
+  qc[4]:SetText(remAfter and QuestText(remAfter, cheap) or "|cff888888-|r")
+  local mix = rp.lines[#REP_METHODS + 2].cells
+  mix[1]:SetText("|cff00ff00Cheapest mix|r")
   mix[2]:SetText("")
   mix[3]:SetText(remNext and MixText(remNext, cheap) or "|cff888888-|r")
   mix[4]:SetText(remAfter and MixText(remAfter, cheap) or "|cff888888-|r")
@@ -4839,7 +5148,7 @@ function WF:ShopRows()
   for id in pairs(WF.ShopList()) do
     local target = TargetName(id)
     local tier = TierOf(id)
-    if target and tier then
+    if target and tier and (Filter().showDone or not IsDone(id)) then
       local qty = QTY[id] or 1
       local haveWrit = Count(id) > 0
       local itemID = IDByName(target)
@@ -4852,7 +5161,7 @@ function WF:ShopRows()
         writPrice = haveWrit and 0 or PriceByID(id),
         itemPrice = haveItem and 0 or (itemID and ItemUnitPrice(itemID, qty)),
         itemID = itemID, prof = k and k[2] or "?", loc = loc, zone = loc.zone,
-        hard = IsHard(id), done = IsDoneToday(id), shop = true,
+        hard = IsHard(id), done = IsDone(id), shop = true,
         bought = haveWrit and haveItem,
         order = WF.routeOrder and WF.routeOrder[id],
       }
@@ -4943,7 +5252,7 @@ local function FillShopRow(row, r)
   elseif r.itemPrice then c.item:SetText(Money(r.itemPrice) .. (r.qty > 1 and (" x" .. r.qty) or ""))
   else c.item:SetText("|cffff6060not on AH|r") end
   local st
-  if r.done then st = "|cff888888turned in|r"
+  if r.done then st = "|cff888888completed|r"
   elseif r.bought then st = "|cff00ff00ready|r"
   -- eins von beiden ist weg: das andere besser nicht kaufen
   elseif not r.haveItem and not r.itemPrice then
@@ -5178,7 +5487,7 @@ end
 function WF:UpdateShopTab()
   if not frame or not frame.tabs or not frame.tabs.shop then return end
   local n = 0
-  for id in pairs(WF.ShopList()) do if not IsDoneToday(id) then n = n + 1 end end
+  for id in pairs(WF.ShopList()) do if not IsDone(id) then n = n + 1 end end
   frame.tabs.shop:SetText(TabText("shop", n > 0 and (" (" .. n .. ")") or ""))
   -- Item-Icons koennen erst nach dem Laden kommen: Tabs auffrischen
   for _, key in ipairs({ "writs", "crates", "rep" }) do
@@ -5214,7 +5523,7 @@ function WF:SetupMinimap()
       tt:AddLine("WritFinder")
       local open, ready = 0, 0
       for id in pairs(WF.ShopList()) do
-        if not IsDoneToday(id) then
+        if not IsDone(id) then
           open = open + 1
           if WF:IsBought(id) then ready = ready + 1 end
         end
@@ -6446,7 +6755,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     WritFinderDB.names = WritFinderDB.names or {}
     WritFinderDB.locations = WritFinderDB.locations or {}
     WritFinderDB.hard = WritFinderDB.hard or {}
-    WritFinderDB.done = WritFinderDB.done or {}
+    WritFinderDB.done = nil -- Tages-Markierungen von vor dem Hotfix
     WritFinderDB.shop = WritFinderDB.shop or {}
     WritFinderDB.inMail = WritFinderDB.inMail or {}
     WritFinderDB.look = nil
